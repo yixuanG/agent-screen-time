@@ -1,0 +1,19 @@
+{
+  "id": "agent-screen-time",
+  "apiVersion": 7,
+  "name": "会话屏幕时间",
+  "version": "0.1.0",
+  "description": "零定时器、低功耗、用户无感的会话级 Screen Time 计时器：记录在每个 agent 对话窗口的前台停留时间，按对话/项目/模型汇总并支持导出。",
+  "author": "agentscreentime",
+  "locales": {
+    "en": {
+      "name": "Agent Screen Time",
+      "description": "Zero-timer, low-power, zero-friction screen time tracker for T3 Code: records foreground time per agent conversation window, with thread/project/model breakdowns and export."
+    }
+  },
+  "permissions": ["ui", "agent"],
+  "entries": {
+    "web": ["logic.js", "storage.js", "ui.js", "web.js"],
+    "styles": ["styles.css"]
+  }
+}

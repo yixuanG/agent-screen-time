@@ -1,0 +1,13 @@
+{
+  "name": "t3x-screen-time",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Low-power, zero-timer, zero-friction per-thread screen time extension for T3 Code Extensions.",
+  "license": "MIT",
+  "scripts": {
+    "test": "node tests/test.cjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
