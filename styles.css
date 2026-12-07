@@ -1,12 +1,22 @@
-/* Theme-aware styles for Agent Screen Time (uses T3 Code CSS variables, supports light & dark). */
+/* Theme-aware styles for Agent Screen Time (uses T3 Code CSS variables, supports light & html.dark). */
 
 .t3x-st-root {
+  --t3x-st-accent: var(--foreground);
+  --t3x-st-bar-bg: var(--muted);
+  --t3x-st-bar-active: var(--foreground);
+  --t3x-st-surface: var(--card, var(--background));
+  --t3x-st-dot-active: #16a34a;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
   color: var(--foreground);
 }
 
+html.dark .t3x-st-root {
+  --t3x-st-dot-active: #4ade80;
+}
+
+/* Optional Corner Pill in chat.overlay */
 .t3x-st-pill {
   position: fixed;
   right: 16px;
@@ -15,18 +25,411 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 9px;
+  padding: 4px 10px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: var(--background);
+  background: var(--card, var(--background));
   color: var(--muted-foreground);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   line-height: 1;
   cursor: pointer;
-  opacity: 0.78;
+  opacity: 0.82;
+  transition: opacity 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
-.t3x-st-pill:hover {
+.t3x-st-pill:hover,
+.t3x-st-pill:focus-visible {
   opacity: 1;
+  color: var(--foreground);
+  border-color: var(--ring, var(--border));
+  outline: none;
+}
+
+html.dark .t3x-st-pill {
+  background: var(--card, var(--background));
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+.t3x-st-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--muted-foreground);
+  flex-shrink: 0;
+}
+
+.t3x-st-pill.is-active .t3x-st-pill-dot {
+  background: #16a34a;
+}
+
+html.dark .t3x-st-pill.is-active .t3x-st-pill-dot {
+  background: #4ade80;
+}
+
+/* Toolbar & Segmented Tabs */
+.t3x-st-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.t3x-st-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--muted);
+}
+
+.t3x-st-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 5px 11px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.t3x-st-seg-btn:hover {
+  color: var(--foreground);
+}
+
+.t3x-st-seg-btn:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+
+.t3x-st-seg-btn.is-active {
+  background: var(--card, var(--background));
+  color: var(--foreground);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+html.dark .t3x-st-seg-btn.is-active {
+  background: var(--background);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+}
+
+/* KPI Grid */
+.t3x-st-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+@media (max-width: 560px) {
+  .t3x-st-kpis {
+    grid-template-columns: 1fr;
+  }
+}
+
+.t3x-st-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 11px 13px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--t3x-st-surface);
+}
+
+.t3x-st-kpi-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+.t3x-st-kpi-value {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--foreground);
+}
+
+.t3x-st-kpi-sub {
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+/* Pure-CSS 24h / Daily Bar Chart */
+.t3x-st-chart-wrap {
+  padding: 12px 12px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--t3x-st-surface);
+}
+
+.t3x-st-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 104px;
+  width: 100%;
+}
+
+.t3x-st-bar-col {
+  flex: 1 1 0;
+  min-width: 3px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.t3x-st-bar-track {
+  width: 100%;
+  max-width: 22px;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: flex-end;
+  border-radius: 4px 4px 2px 2px;
+  background: var(--t3x-st-bar-bg);
+  overflow: hidden;
+}
+
+.t3x-st-bar-fill {
+  width: 100%;
+  height: 0%;
+  border-radius: 4px 4px 0 0;
+  background: transparent;
+  opacity: 0.85;
+  transition: height 0.16s ease, opacity 0.12s ease;
+}
+
+.t3x-st-bar-fill.has-value {
+  background: var(--t3x-st-bar-active);
+}
+
+.t3x-st-bar-col:hover .t3x-st-bar-fill.has-value {
+  opacity: 1;
+}
+
+.t3x-st-bar-tick {
+  height: 13px;
+  font-size: 10px;
+  line-height: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+/* Ranked Breakdown List */
+.t3x-st-empty {
+  padding: 22px 14px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+  border-radius: 9px;
+  border: 1px dashed var(--border);
+  background: var(--t3x-st-surface);
+}
+
+.t3x-st-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.t3x-st-item {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--t3x-st-surface);
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.t3x-st-item.is-clickable {
+  cursor: pointer;
+}
+
+.t3x-st-item.is-clickable:hover {
+  background: var(--muted);
+  border-color: var(--ring, var(--border));
+}
+
+.t3x-st-item.is-clickable:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+
+.t3x-st-item.is-disabled {
+  opacity: 0.86;
+}
+
+.t3x-st-item-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.t3x-st-item-main {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.t3x-st-item-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.t3x-st-item-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.t3x-st-item-meta {
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+.t3x-st-item-stats {
+  flex-shrink: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-variant-numeric: tabular-nums;
+}
+
+.t3x-st-item-duration {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.t3x-st-item-share {
+  font-size: 11px;
+  color: var(--muted-foreground);
+  min-width: 30px;
+  text-align: right;
+}
+
+.t3x-st-progress-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--muted);
+  overflow: hidden;
+}
+
+.t3x-st-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--foreground);
+  opacity: 0.72;
+}
+
+html.dark .t3x-st-progress-fill {
+  opacity: 0.82;
+}
+
+/* Controls, Fallback Export & Diagnostics */
+.t3x-st-select-trigger {
+  min-width: 116px;
+}
+
+.t3x-st-native-select {
+  min-width: 116px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--input, var(--border));
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 12px;
+}
+
+.t3x-st-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.t3x-st-fallback-export {
+  margin: 8px 0;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.t3x-st-fallback-export-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+.t3x-st-export-textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--input, var(--border));
+  background: var(--background);
+  color: var(--foreground);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.t3x-st-diagnostics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.t3x-st-diag-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--muted);
+  font-size: 11.5px;
+}
+
+.t3x-st-diag-label {
+  color: var(--muted-foreground);
+}
+
+.t3x-st-diag-val {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--foreground);
 }
