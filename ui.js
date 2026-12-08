@@ -34,59 +34,533 @@ const ScreenTimeUI = ((Logic, Storage) => {
     return dayKey.slice(5); // MM-DD
   }
 
+  function buildFlipSlotStyle(slot) {
+    if (!slot) return { visibility: "hidden" };
+    if (slot.active) {
+      if (slot.delayOffMs === null || slot.delayOffMs === undefined) {
+        return { visibility: "visible" };
+      }
+      return {
+        visibility: "visible",
+        animationName: "t3x-st-flip-off",
+        animationDuration: "1ms",
+        animationTimingFunction: "step-start",
+        animationDelay: `${slot.delayOffMs}ms`,
+        animationFillMode: "forwards",
+      };
+    }
+    if (slot.delayOffMs === null || slot.delayOffMs === undefined) {
+      return {
+        visibility: "hidden",
+        animationName: "t3x-st-flip-on",
+        animationDuration: "1ms",
+        animationTimingFunction: "step-start",
+        animationDelay: `${slot.delayOnMs}ms`,
+        animationFillMode: "forwards",
+      };
+    }
+    return {
+      visibility: "hidden",
+      animationName: "t3x-st-flip-on, t3x-st-flip-off",
+      animationDuration: "1ms, 1ms",
+      animationTimingFunction: "step-start, step-start",
+      animationDelay: `${slot.delayOnMs}ms, ${slot.delayOffMs}ms`,
+      animationFillMode: "forwards, forwards",
+    };
+  }
+
   /**
-   * Optional silent corner pill rendered inside chat.overlay when showCornerPill === true.
-   * Purely render-computed: sums saved today ms + current open span elapsed at render time.
+   * Optional silent corner pill rendered inside chat.overlay when showCornerPill or showCacheTimer is true.
+   * Purely render-computed with zero JS timers and zero continuous animations (C-flip discrete 1ms swaps only).
    */
   function createCornerPill(host, controller) {
     const { React, h } = host;
     const useLangAndTranslator = createUseLangAndTranslator(host);
 
-    return function CornerPill({ identity }) {
-      React.useSyncExternalStore(controller.subscribe, controller.getVersion);
+    return function CornerPill({ identity, cacheContext }) {
+      const storeVersion = React.useSyncExternalStore(controller.subscribe, controller.getVersion);
+      const storageVersion =
+        typeof controller.getStorageVersion === "function"
+          ? controller.getStorageVersion()
+          : storeVersion;
       const { lang, t } = useLangAndTranslator();
       const prefs = controller.getPrefs();
+      const reanchorEpoch =
+        typeof controller.getCacheReanchorEpoch === "function"
+          ? controller.getCacheReanchorEpoch()
+          : 0;
+      const stAnchorEpoch =
+        typeof controller.getScreenTimeAnchorEpoch === "function"
+          ? controller.getScreenTimeAnchorEpoch()
+          : 0;
 
-      if (!prefs.showCornerPill || !identity || !identity.key) {
+      const hasIdentity = Boolean(identity && identity.key);
+      const showScreenTime = Boolean(prefs.showCornerPill && hasIdentity);
+      const wantCache = Boolean(prefs.showCacheTimer && hasIdentity && cacheContext);
+
+      const nowWall = showScreenTime || wantCache ? Date.now() : 0;
+      const nowMono =
+        (showScreenTime || wantCache) &&
+        typeof performance !== "undefined" &&
+        typeof performance.now === "function"
+          ? performance.now()
+          : nowWall;
+      const todayKey = showScreenTime ? Logic.localDayKey(nowWall) : "";
+
+      // Memoize sum of historical days (!== todayKey) strictly on storageVersion so streaming,
+      // focus/blur, span opens, and activity re-anchors perform zero historical bucket reads.
+      const priorDaysMs = React.useMemo(() => {
+        if (!showScreenTime || !identity?.key) return 0;
+        void storageVersion;
+        return typeof Storage.getThreadSavedMs === "function"
+          ? Storage.getThreadSavedMs(host.storage, identity.key, todayKey)
+          : 0;
+      }, [showScreenTime, identity?.key, todayKey, storageVersion]);
+
+      const cacheObs = cacheContext?.observation || null;
+      const cacheContextSig = cacheObs?.contextSig ?? null;
+      const cacheFallbackKey = cacheContext?.fallbackKey ?? null;
+
+      const evaluateLiveCache = (evalWall, evalMono) => {
+        if (!wantCache) return null;
+        const storedHighWater =
+          cacheContextSig && typeof controller.getCacheHighWaterNow === "function"
+            ? controller.getCacheHighWaterNow(identity.key, cacheContextSig, cacheFallbackKey, evalMono)
+            : null;
+        const obsHighWater =
+          cacheObs && Number.isFinite(cacheObs.highWaterNow)
+            ? cacheObs.highWaterMono !== null &&
+              Number.isFinite(cacheObs.highWaterMono) &&
+              Number.isFinite(evalMono)
+              ? cacheObs.highWaterNow + Math.max(0, Math.round(evalMono - cacheObs.highWaterMono))
+              : cacheObs.highWaterNow
+            : null;
+        const mergedHighWater =
+          storedHighWater !== null && obsHighWater !== null
+            ? Math.max(storedHighWater, obsHighWater)
+            : storedHighWater !== null
+              ? storedHighWater
+              : obsHighWater;
+        const latchedExpiredAt =
+          cacheContextSig && typeof controller.getCacheExpiredDeadline === "function"
+            ? controller.getCacheExpiredDeadline(identity.key, cacheContextSig, cacheFallbackKey)
+            : null;
+        const latched =
+          latchedExpiredAt === null &&
+          Boolean(
+            cacheContextSig &&
+              typeof controller.isCacheExpiredLatched === "function" &&
+              controller.isCacheExpiredLatched(identity.key, cacheContextSig, cacheFallbackKey),
+          );
+        return Logic.evaluateCacheState({
+          enabled: true,
+          embedded: false,
+          driver: cacheContext.driver,
+          providerInstanceId: cacheContext.providerInstanceId,
+          providerDisplayName: cacheContext.providerDisplayName,
+          model: cacheContext.model,
+          lastRunModel: cacheObs?.lastRunModel ?? null,
+          lastRunProviderInstanceId: cacheObs?.lastRunProviderInstanceId ?? null,
+          lastRunDriver: cacheObs?.lastRunDriver ?? null,
+          attributionUncertain: Boolean(cacheObs?.attributionUncertain),
+          hasPriorRealUsage: Boolean(cacheObs?.hasSeenRealUsage),
+          working: cacheContext.working,
+          awaiting: cacheContext.awaiting,
+          compacting: cacheContext.compacting,
+          justCompacted: Boolean(cacheObs?.postCompaction),
+          context: cacheContext.context,
+          clampedContextUpdatedAt: cacheObs?.clampedContextUpdatedAt ?? null,
+          observedTurnStartAt: cacheObs?.turnStartAt ?? null,
+          observedTurnEndAt: cacheObs?.turnEndAt ?? null,
+          observedRequestStartAt: cacheObs?.lastRequestStartAt ?? null,
+          observedUpstreamReqStart: cacheObs?.lastUpstreamReqStart ?? null,
+          observedUpstreamExpiresAt: cacheObs?.lastUpstreamExpiresAt ?? null,
+          observedUpstreamTtlMs: cacheObs?.lastUpstreamTtlMs ?? null,
+          observedPinnedUpstreamSpanMs: cacheObs?.pinnedUpstreamSpanMs ?? null,
+          observedAnchorWall: cacheObs?.anchorObservedWall ?? null,
+          observedAnchorMono: cacheObs?.anchorObservedMono ?? null,
+          highWaterNow: mergedHighWater,
+          latchedExpiredAt,
+          latchedExpired: latched,
+          overrides: prefs.cacheTtlOverrides,
+          now: evalWall,
+          nowMono: evalMono,
+          lang,
+        });
+      };
+
+      const cacheState = evaluateLiveCache(nowWall, nowMono);
+
+      const isCountdownExpired = Boolean(
+        cacheState &&
+          cacheState.visible &&
+          cacheState.tone === "expired" &&
+          (cacheState.kind === "countdown" || cacheState.kind === "uncertain_countdown"),
+      );
+      const cacheEvalNow =
+        cacheState && cacheState.visible && Number.isFinite(cacheState.effectiveNow)
+          ? cacheState.effectiveNow
+          : nowWall;
+      const cacheExpiresAt =
+        cacheState && cacheState.visible && Number.isFinite(cacheState.expiresAt)
+          ? cacheState.expiresAt
+          : null;
+      React.useEffect(() => {
+        if (cacheState && cacheState.visible && cacheContextSig && hasIdentity) {
+          if (typeof controller.recordCacheClockSample === "function") {
+            controller.recordCacheClockSample(
+              identity.key,
+              cacheContextSig,
+              cacheEvalNow,
+              isCountdownExpired,
+              cacheExpiresAt,
+              nowMono,
+            );
+          } else if (isCountdownExpired && typeof controller.latchCacheExpired === "function") {
+            controller.latchCacheExpired(identity.key, cacheContextSig, cacheExpiresAt);
+          }
+        }
+      }, [
+        isCountdownExpired,
+        cacheEvalNow,
+        cacheExpiresAt,
+        identity?.key,
+        cacheContextSig,
+        Boolean(cacheState && cacheState.visible),
+      ]);
+
+      const cacheVisible = Boolean(cacheState && cacheState.visible);
+      const baseScheduleKey = cacheVisible
+        ? `${cacheState.kind}:${cacheState.switchType || ""}:${cacheState.mode}:${cacheState.anchorAt ?? 0}:${cacheState.displayAnchorAt ?? 0}:${cacheState.expiresAt ?? 0}:${cacheState.ttlMs ?? 0}:${cacheState.awaiting || ""}:${isCountdownExpired || cacheState.latchedExpired ? 1 : 0}:${lang}:${reanchorEpoch}`
+        : "hidden";
+
+      // Ref-cached strictly by scheduleKey (stronger semantic guarantee than useMemo) so
+      // unrelated re-renders can never recompute delays and mutate animation-delay in place.
+      // Also detects wall-vs-monotonic clock jumps (>5s drift) on re-render so the CSS C-flip
+      // timeline stays synced with the tooltip after a forward wall-clock jump.
+      const scheduleCacheRef = React.useRef({
+        baseKey: null,
+        key: null,
+        schedule: null,
+        builtWall: null,
+        builtMono: null,
+        driftEpoch: 0,
+      });
+      if (
+        cacheVisible &&
+        scheduleCacheRef.current.baseKey === baseScheduleKey &&
+        scheduleCacheRef.current.schedule &&
+        Number.isFinite(scheduleCacheRef.current.builtWall) &&
+        Number.isFinite(scheduleCacheRef.current.builtMono)
+      ) {
+        const wallDelta = cacheEvalNow - scheduleCacheRef.current.builtWall;
+        const monoDelta = nowMono - scheduleCacheRef.current.builtMono;
+        if (Math.abs(wallDelta - monoDelta) > 5000) {
+          scheduleCacheRef.current.driftEpoch += 1;
+        }
+      }
+      const scheduleKey = cacheVisible
+        ? `${baseScheduleKey}:${scheduleCacheRef.current.driftEpoch}`
+        : "hidden";
+      if (scheduleCacheRef.current.key !== scheduleKey) {
+        scheduleCacheRef.current = {
+          baseKey: baseScheduleKey,
+          key: scheduleKey,
+          builtWall: cacheVisible ? cacheEvalNow : null,
+          builtMono: cacheVisible ? nowMono : null,
+          driftEpoch: scheduleCacheRef.current.driftEpoch,
+          schedule: cacheVisible
+            ? Logic.buildCacheSchedule({
+                kind: cacheState.kind,
+                switchType: cacheState.switchType,
+                mode: cacheState.mode,
+                anchorAt: cacheState.anchorAt,
+                displayAnchorAt: cacheState.displayAnchorAt,
+                expiresAt: cacheState.expiresAt,
+                ttlMs: cacheState.ttlMs,
+                awaiting: cacheState.awaiting,
+                latchedExpired: cacheState.latchedExpired,
+                now: cacheEvalNow,
+                lang,
+              })
+            : null,
+        };
+      }
+      const cacheSchedule = scheduleCacheRef.current.schedule;
+
+      let totalThreadMs = 0;
+      let isActive = false;
+      let isRunning = false;
+      let stScheduleKey = "hidden";
+      let remainingIdleMs = Infinity;
+
+      if (showScreenTime) {
+        const todayBucket = Storage.getDayBucket(host.storage, todayKey);
+        const savedEntry = todayBucket?.threads
+          ? Logic.safeGetOwn(todayBucket.threads, identity.key)
+          : null;
+        const todaySavedMs = savedEntry?.ms || 0;
+        const savedTotalMs = priorDaysMs + todaySavedMs;
+        const liveTotalMs =
+          typeof controller.getLiveElapsedMs === "function"
+            ? controller.getLiveElapsedMs(nowMono, identity.key)
+            : 0;
+        totalThreadMs = savedTotalMs + liveTotalMs;
+
+        const idlePaused =
+          typeof controller.isIdlePaused === "function"
+            ? Boolean(controller.isIdlePaused(nowMono))
+            : false;
+        const engineState = typeof controller.getState === "function" ? controller.getState() : null;
+        const openSpan = engineState?.openSpan || null;
+        const isSpanForThread = engineState
+          ? Boolean(openSpan && openSpan.key === identity.key)
+          : true;
+        isRunning = Boolean(prefs.trackingEnabled && !idlePaused && isSpanForThread);
+        isActive = isRunning;
+
+        const openSpanId =
+          isSpanForThread && openSpan ? (openSpan.id ?? Math.round(openSpan.startMono)) : 0;
+        const effectiveIdleMs = engineState ? engineState.effectiveIdleMs || 0 : 0;
+        remainingIdleMs =
+          isRunning && effectiveIdleMs > 0 && openSpan
+            ? Math.max(0, openSpan.lastActivityMono + effectiveIdleMs - nowMono)
+            : Infinity;
+        stScheduleKey = `${identity.key}:${savedTotalMs}:${openSpanId}:${isRunning ? 1 : 0}:${effectiveIdleMs}:${lang}:${stAnchorEpoch}`;
+      }
+
+      // Ref-cached strictly by stScheduleKey so streaming re-renders never mutate animation-delay in place.
+      const stScheduleCacheRef = React.useRef({ key: null, schedule: null });
+      if (stScheduleCacheRef.current.key !== stScheduleKey) {
+        stScheduleCacheRef.current = {
+          key: stScheduleKey,
+          schedule: showScreenTime
+            ? Logic.buildScreenTimeSchedule({
+                baseMs: totalThreadMs,
+                running: isRunning,
+                remainingIdleMs,
+                lang,
+              })
+            : null,
+        };
+      }
+      const stSchedule = stScheduleCacheRef.current.schedule;
+
+      if (!showScreenTime && !cacheVisible) {
         return null;
       }
 
-      const nowWall = Date.now();
-      const todayKey = Logic.localDayKey(nowWall);
-      const todayBucket = Storage.getDayBucket(host.storage, todayKey);
-      const savedEntry = todayBucket?.threads ? Logic.safeGetOwn(todayBucket.threads, identity.key) : null;
-      const savedMs = savedEntry?.ms || 0;
-      const liveMs =
-        typeof controller.getLiveTodayElapsedMs === "function"
-          ? controller.getLiveTodayElapsedMs(nowWall, undefined, identity.key)
-          : controller.getLiveElapsedMs(undefined, identity.key);
-      const totalTodayMs = savedMs + liveMs;
+      const buildScreenTimeLabels = (evalWall, evalMono) => {
+        if (!showScreenTime) return { tooltipText: "", ariaText: "" };
+        const evalTodayKey = Logic.localDayKey(evalWall);
+        const evalTodayBucket = Storage.getDayBucket(host.storage, evalTodayKey);
+        const evalTodaySavedMs = evalTodayBucket?.threads
+          ? Logic.safeGetOwn(evalTodayBucket.threads, identity.key)?.ms || 0
+          : 0;
+        const evalPriorMs =
+          evalTodayKey === todayKey
+            ? priorDaysMs
+            : typeof Storage.getThreadSavedMs === "function"
+              ? Storage.getThreadSavedMs(host.storage, identity.key, evalTodayKey)
+              : 0;
+        const evalLiveTotalMs =
+          typeof controller.getLiveElapsedMs === "function"
+            ? controller.getLiveElapsedMs(evalMono, identity.key)
+            : 0;
+        const evalLiveTodayMs =
+          typeof controller.getLiveTodayElapsedMs === "function"
+            ? controller.getLiveTodayElapsedMs(evalWall, evalMono, identity.key)
+            : evalLiveTotalMs;
+        const evalTotalMs = evalPriorMs + evalTodaySavedMs + evalLiveTotalMs;
+        const evalTodayMs = evalTodaySavedMs + evalLiveTodayMs;
+        const evalIdlePaused =
+          typeof controller.isIdlePaused === "function"
+            ? Boolean(controller.isIdlePaused(evalMono))
+            : false;
+        const exactTotal = Logic.formatExactDwell(evalTotalMs, lang);
+        const shortTotal = Logic.formatDuration(evalTotalMs, lang);
+        const exactToday = Logic.formatExactDwell(evalTodayMs, lang);
+        const hasPrior = evalPriorMs > 0 || evalTotalMs > evalTodayMs;
 
-      const label = Logic.formatDuration(totalTodayMs, lang);
-      const tooltip = t(
-        `当前对话今日前台停留：${label}（点击打开屏幕时间设置）`,
-        `Today in this thread: ${label} (click to open Screen Time settings)`,
+        const tooltipText = evalIdlePaused
+          ? hasPrior
+            ? t(
+                `当前对话累计停留：${exactTotal}（今日 ${exactToday}，无操作已暂停，点击打开屏幕时间设置）`,
+                `This thread total: ${exactTotal} (today: ${exactToday}; paused due to inactivity; click to open Screen Time settings)`,
+              )
+            : t(
+                `当前对话累计停留：${exactTotal}（无操作已暂停，点击打开屏幕时间设置）`,
+                `This thread total: ${exactTotal} (paused due to inactivity; click to open Screen Time settings)`,
+              )
+          : hasPrior
+            ? t(
+                `当前对话累计停留：${exactTotal}（今日 ${exactToday}，点击打开屏幕时间设置）`,
+                `This thread total: ${exactTotal} (today: ${exactToday}; click to open Screen Time settings)`,
+              )
+            : t(
+                `当前对话累计停留：${exactTotal}（点击打开屏幕时间设置）`,
+                `This thread total: ${exactTotal} (click to open Screen Time settings)`,
+              );
+
+        const ariaText = evalIdlePaused
+          ? t(
+              `当前对话累计停留 ${shortTotal}（无操作已暂停，点击打开屏幕时间设置）`,
+              `This thread total ${shortTotal} (paused due to inactivity; click to open Screen Time settings)`,
+            )
+          : t(
+              `当前对话累计停留 ${shortTotal}（点击打开屏幕时间设置）`,
+              `This thread total ${shortTotal} (click to open Screen Time settings)`,
+            );
+
+        return { tooltipText, ariaText };
+      };
+
+      const { tooltipText: stTooltip, ariaText: stAriaLabel } = buildScreenTimeLabels(
+        nowWall,
+        nowMono,
       );
 
+      const openSettings = () => {
+        try {
+          if (typeof host.openSettings === "function") {
+            host.openSettings();
+          }
+        } catch {
+          // Ignore navigation errors
+        }
+      };
+
+      const screenTimeSegment = showScreenTime
+        ? h(
+            "span",
+            {
+              key: `st:${stScheduleKey}`,
+              className: "t3x-st-time-stack",
+              "aria-hidden": "true",
+              "data-st-pending-flips": String(stSchedule.pendingFlips),
+            },
+            stSchedule.slots.map((slot) =>
+              h(
+                "span",
+                {
+                  key: `t-${slot.index}`,
+                  className: `t3x-st-time-slot${slot.paused ? " is-paused" : " is-active"}`,
+                  style: buildFlipSlotStyle(slot),
+                },
+                h("span", { className: "t3x-st-pill-dot", "aria-hidden": "true" }),
+                h("span", { className: "t3x-st-pill-text" }, slot.label),
+              ),
+            ),
+          )
+        : null;
+
+      const cacheSegment = cacheVisible
+        ? h(
+            "span",
+            {
+              key: `cache:${scheduleKey}`,
+              className: "t3x-st-cache-stack",
+              "aria-hidden": "true",
+              "data-cache-pending-flips": String(cacheSchedule.pendingFlips),
+            },
+            cacheSchedule.slots.map((slot) => {
+              const toneClass =
+                slot.tone === "best_effort" ? "is-best-effort" : `is-${slot.tone}`;
+              return h(
+                "span",
+                {
+                  key: `s-${slot.index}`,
+                  className: `t3x-st-cache-slot ${toneClass}`,
+                  style: buildFlipSlotStyle(slot),
+                },
+                h("span", { className: "t3x-st-cache-dot", "aria-hidden": "true" }),
+                h("span", { className: "t3x-st-cache-label" }, slot.label),
+              );
+            }),
+          )
+        : null;
+
+      const refreshTooltip = (ev) => {
+        try {
+          if (!ev || !ev.currentTarget) return;
+          const liveWall = Date.now();
+          const liveMono =
+            typeof performance !== "undefined" && typeof performance.now === "function"
+              ? performance.now()
+              : liveWall;
+          const liveStTooltip = showScreenTime
+            ? buildScreenTimeLabels(liveWall, liveMono).tooltipText
+            : null;
+          if (!cacheVisible) {
+            ev.currentTarget.title = liveStTooltip || "";
+            return;
+          }
+          const liveCacheState = evaluateLiveCache(liveWall, liveMono) || cacheState;
+          const liveCacheNow = Number.isFinite(liveCacheState.effectiveNow)
+            ? liveCacheState.effectiveNow
+            : liveWall;
+          const liveExpired = Boolean(
+            liveCacheState.visible &&
+              liveCacheState.tone === "expired" &&
+              (liveCacheState.kind === "countdown" || liveCacheState.kind === "uncertain_countdown"),
+          );
+          if (
+            cacheContextSig &&
+            hasIdentity &&
+            typeof controller.recordCacheClockSample === "function"
+          ) {
+            controller.recordCacheClockSample(
+              identity.key,
+              cacheContextSig,
+              liveCacheNow,
+              liveExpired,
+              liveCacheState.expiresAt,
+              liveMono,
+            );
+          }
+          ev.currentTarget.title = Logic.formatCacheTooltip(
+            liveCacheState,
+            liveCacheNow,
+            lang,
+            liveStTooltip,
+          );
+        } catch {
+          // Ignore DOM errors
+        }
+      };
+
+      const tooltip = cacheVisible
+        ? Logic.formatCacheTooltip(cacheState, cacheEvalNow, lang, showScreenTime ? stTooltip : null)
+        : stTooltip;
+      const ariaLabel = cacheVisible
+        ? Logic.formatCacheAriaLabel(cacheState, lang, showScreenTime ? stAriaLabel : null)
+        : stAriaLabel;
+      const pillClass = cacheVisible
+        ? showScreenTime
+          ? `t3x-st-pill t3x-st-pill-combined${isActive ? " is-active" : " is-paused"}`
+          : "t3x-st-pill t3x-st-pill-cache-only"
+        : `t3x-st-pill${isActive ? " is-active" : " is-paused"}`;
+
+      // Stable 3-child layout under <button> with distinct keyed segments so toggling cacheVisible
+      // (e.g. turn start/end, compaction) NEVER changes screenTimeSegment's parent or remounts its
+      // live C-flip CSS animations, and toggling showScreenTime never remounts cacheSegment.
       return h(
         "button",
         {
           type: "button",
-          className: `t3x-st-pill${prefs.trackingEnabled ? " is-active" : " is-paused"}`,
+          className: pillClass,
           title: tooltip,
-          "aria-label": tooltip,
-          onClick: () => {
-            try {
-              if (typeof host.openSettings === "function") {
-                host.openSettings();
-              }
-            } catch {
-              // Ignore navigation errors
-            }
-          },
+          "aria-label": ariaLabel,
+          "aria-live": "off",
+          onMouseEnter: refreshTooltip,
+          onFocus: refreshTooltip,
+          onClick: openSettings,
         },
-        h("span", { className: "t3x-st-pill-dot", "aria-hidden": "true" }),
-        h("span", { className: "t3x-st-pill-text" }, label),
+        cacheSegment,
+        cacheVisible && showScreenTime
+          ? h("span", { key: "st-sep", className: "t3x-st-pill-sep", "aria-hidden": "true" })
+          : null,
+        screenTimeSegment,
       );
     };
   }
@@ -785,6 +1259,247 @@ const ScreenTimeUI = ((Logic, Storage) => {
         );
       }
 
+      async function handleCacheOverrideChange(harnessKey, rawValue) {
+        const nextOverrides = Logic.sanitizeCacheTtlOverrides(prefs.cacheTtlOverrides);
+        if (rawValue === "auto") {
+          delete nextOverrides[harnessKey];
+        } else if (rawValue === "off" || rawValue === "best_effort") {
+          Logic.safeSetOwn(nextOverrides, harnessKey, rawValue);
+        } else {
+          const n = Number(rawValue);
+          if (
+            Number.isFinite(n) &&
+            Math.trunc(n) === n &&
+            n >= 1 &&
+            n <= Logic.MAX_CACHE_TTL_OVERRIDE_MINUTES
+          ) {
+            Logic.safeSetOwn(nextOverrides, harnessKey, n);
+          } else {
+            return;
+          }
+        }
+        await handlePrefsPatch({ cacheTtlOverrides: nextOverrides });
+      }
+
+      const configuredHarnesses = React.useMemo(() => {
+        const byKey = new Map();
+        const addEntry = (entry) => {
+          if (!entry || !entry.key) return;
+          if (!byKey.has(entry.key)) {
+            byKey.set(entry.key, entry);
+          } else {
+            const cur = byKey.get(entry.key);
+            if (!cur.driver && entry.driver) cur.driver = entry.driver;
+            if ((!cur.name || cur.name === cur.key) && entry.name) cur.name = entry.name;
+            if (!cur.model && entry.model) cur.model = entry.model;
+            if (Array.isArray(entry.models) && entry.models.length > 0 && cur.models.length === 0) {
+              cur.models = entry.models;
+            }
+          }
+        };
+
+        // 1. Live providers from host.agent.providers() and overlay cache
+        let hostProviders = [];
+        try {
+          if (host?.agent && typeof host.agent.providers === "function") {
+            const list = host.agent.providers();
+            if (Array.isArray(list)) hostProviders = list;
+          }
+        } catch {
+          hostProviders = [];
+        }
+        const cachedProviders =
+          typeof controller.getKnownProviders === "function" ? controller.getKnownProviders() : [];
+        const providerSources = hostProviders.length > 0 ? hostProviders : cachedProviders;
+
+        // Pick most recently active model per providerInstanceId from liveThreads
+        const recentModelByInstance = new Map();
+        if (Array.isArray(liveThreads)) {
+          for (const th of liveThreads) {
+            const instId =
+              typeof th?.instanceId === "string" && th.instanceId.trim()
+                ? th.instanceId.trim()
+                : typeof th?.providerInstanceId === "string" && th.providerInstanceId.trim()
+                  ? th.providerInstanceId.trim()
+                  : null;
+            const m = typeof th?.model === "string" && th.model.trim() ? th.model.trim() : null;
+            if (instId && m && !recentModelByInstance.has(instId)) {
+              recentModelByInstance.set(instId, m);
+            }
+          }
+        }
+
+        for (const p of providerSources) {
+          if (!p || typeof p.instanceId !== "string" || !p.instanceId.trim()) continue;
+          const key = p.instanceId.trim();
+          const hasSavedOverride = Logic.hasOwn(prefs.cacheTtlOverrides, key);
+          if (p.enabled === false && !hasSavedOverride) continue;
+          const models = Array.isArray(p.models)
+            ? p.models
+                .map((m) =>
+                  typeof m === "string"
+                    ? m
+                    : typeof m?.id === "string"
+                      ? m.id
+                      : typeof m?.slug === "string"
+                        ? m.slug
+                        : null,
+                )
+                .filter(Boolean)
+            : [];
+          const repModel = recentModelByInstance.get(key) || models[0] || null;
+          addEntry({
+            key,
+            driver: typeof p.driver === "string" && p.driver.trim() ? p.driver.trim() : null,
+            name:
+              typeof p.name === "string" && p.name.trim()
+                ? p.name.trim()
+                : typeof p.displayName === "string" && p.displayName.trim()
+                  ? p.displayName.trim()
+                  : key,
+            model: repModel,
+            models,
+          });
+        }
+
+        // 2. Any already-saved override keys so users can always inspect or reset them
+        for (const key of Object.keys(prefs.cacheTtlOverrides || {})) {
+          addEntry({
+            key,
+            driver: key,
+            name: key,
+            model: recentModelByInstance.get(key) || null,
+            models: [],
+          });
+        }
+
+        // 3. Fallback from liveThreads / recorded meta / built-in defaults if no provider list yet
+        if (byKey.size === 0) {
+          for (const [instId, m] of recentModelByInstance.entries()) {
+            addEntry({ key: instId, driver: instId, name: instId, model: m, models: [m] });
+          }
+          for (const rec of Object.values(allData.meta || {})) {
+            if (rec && typeof rec.driver === "string" && rec.driver.trim()) {
+              const drv = rec.driver.trim();
+              addEntry({
+                key: drv,
+                driver: drv,
+                name: drv,
+                model: typeof rec.model === "string" ? rec.model : null,
+                models: [],
+              });
+            }
+          }
+        }
+        if (byKey.size === 0) {
+          addEntry({ key: "claudeAgent", driver: "claudeAgent", name: "Claude Code", model: "claude-sonnet-4-6", models: [] });
+          addEntry({ key: "codex", driver: "codex", name: "Codex", model: "gpt-5.6", models: [] });
+          addEntry({ key: "antigravity", driver: "antigravity", name: "Antigravity", model: "gemini-3-pro", models: [] });
+        }
+
+        return Array.from(byKey.values());
+      }, [liveThreads, allData.meta, prefs.cacheTtlOverrides, storeVersion, localRev]);
+
+      function renderCacheHarnessesPanel() {
+        if (!prefs.showCacheTimer) return null;
+        return h(
+          "div",
+          { className: "t3x-st-cache-harnesses" },
+          h(
+            "div",
+            { className: "t3x-st-cache-harnesses-head" },
+            h(
+              "span",
+              { className: "t3x-st-cache-harnesses-title" },
+              t("各 Harness 缓存窗口配置", "Per-Harness Cache Windows"),
+            ),
+            h(
+              "span",
+              { className: "t3x-st-cache-harnesses-sub" },
+              t(
+                "默认采用保守时限，可按订阅/网关按需调整",
+                "Conservative defaults; customize per subscription or gateway",
+              ),
+            ),
+          ),
+          configuredHarnesses.map((item) => {
+            const policy = Logic.resolveCachePolicy({
+              driver: item.driver,
+              providerInstanceId: item.key,
+              model: item.model,
+              overrides: prefs.cacheTtlOverrides,
+            });
+            const hasOverride = Logic.hasOwn(prefs.cacheTtlOverrides, item.key);
+            const curOverride = hasOverride ? Logic.safeGetOwn(prefs.cacheTtlOverrides, item.key) : null;
+            const selectVal = curOverride !== null ? String(curOverride) : "auto";
+
+            // Detect multi-vendor gateway providers (e.g. claudeAgent_magpie, Cursor, OpenCode),
+            // counting distinct vendors so OpenAI sub-families (gpt-5.6 + gpt-5.4) stay OpenAI.
+            const distinctVendors = new Set();
+            for (const m of item.models || []) {
+              const v = Logic.classifyCacheFamily(item.driver, m, item.key).vendor;
+              if (v && v !== "unknown") distinctVendors.add(v);
+            }
+            const isGateway = distinctVendors.size > 1;
+            const options = Logic.getCacheTtlOptionsForFamily(
+              isGateway ? "gateway" : policy.family,
+              lang,
+              curOverride,
+            );
+            const familyBadgeText = isGateway
+              ? t("多模型网关（按模型匹配）", "Multi-model gateway")
+              : lang === "en"
+                ? policy.labelEn
+                : policy.labelZh;
+            const basisBadgeText =
+              policy.mode === "off"
+                ? t("已关闭", "Off")
+                : Logic.formatCacheBasisLabel(policy.basis, lang);
+
+            let hintText = null;
+            if (policy.claudeHint && !isGateway) {
+              hintText = t(
+                "Claude 订阅用户主对话限额内通常为 1 小时（默认保守按 5 分钟估算）",
+                "Claude Pro/Max main threads typically get 1h within limits (5m conservative default)",
+              );
+            } else if (isGateway) {
+              hintText = t(
+                "「默认」时自动按当前对话所选模型匹配厂商窗口；指定具体时长将覆盖该网关全部模型",
+                "Default matches the active thread's model family; setting a fixed window overrides all models on this gateway",
+              );
+            } else if (policy.family === "gemini" || policy.family === "deepseek" || policy.family === "grok") {
+              hintText = t(
+                "该厂商隐式缓存无固定清空时限，默认仅显示已停留时间（尽力缓存）",
+                "No guaranteed fixed TTL for implicit caching; defaults to dwell-time best-effort display",
+              );
+            }
+
+            return h(
+              "div",
+              { key: item.key, className: "t3x-st-cache-harness-row" },
+              h(
+                "div",
+                { className: "t3x-st-cache-harness-info" },
+                h(
+                  "div",
+                  { className: "t3x-st-cache-harness-title-line" },
+                  h("span", { className: "t3x-st-cache-harness-name" }, item.name),
+                  h(Badge, { variant: "outline" }, familyBadgeText),
+                  h(Badge, { variant: "outline" }, basisBadgeText),
+                ),
+                hintText ? h("span", { className: "t3x-st-cache-harness-hint" }, hintText) : null,
+              ),
+              renderSelect(
+                selectVal,
+                options,
+                t(`${item.name} 缓存窗口`, `${item.name} cache window`),
+                (val) => handleCacheOverrideChange(item.key, val),
+              ),
+            );
+          }),
+        );
+      }
+
       const rangeTabs = [
         { id: "today", label: t("今天", "Today") },
         { id: "7d", label: t("7天", "7d") },
@@ -957,8 +1672,8 @@ const ScreenTimeUI = ((Logic, Storage) => {
           h(Row, {
             title: t("显示聊天角落胶囊", "Show corner pill in chat"),
             description: t(
-              "默认关闭（完全无感）；开启后在对话右下角静态显示今日累计时长。",
-              "Off by default for zero visual clutter; displays static today elapsed time when enabled.",
+              "默认关闭（完全无感）；开启后在对话右下角平滑显示当前对话累计停留时长（零 JS 定时器，跨天或切换对话不重置）。",
+              "Off by default for zero visual clutter; smoothly shows cumulative foreground time for the current thread (zero JS timers, persists across switches and midnight).",
             ),
             control: renderSwitch(
               prefs.showCornerPill,
@@ -967,10 +1682,35 @@ const ScreenTimeUI = ((Logic, Storage) => {
             ),
           }),
           h(Row, {
+            title: t("按 Harness 显示缓存停留提示", "Show per-harness cache timer"),
+            description: t(
+              "默认关闭；开启后在对话空闲或等待批准时提示当前工具/模型的缓存窗口与停留时间（零 JS 定时器，仅用延迟 CSS 切换，避免缓存过期后全量重读上下文）。",
+              "Off by default; shows per-harness prompt cache freshness and dwell time when idle or awaiting input/approval (zero JS timers, delayed CSS flips only).",
+            ),
+            control: renderSwitch(
+              prefs.showCacheTimer,
+              t("按 Harness 显示缓存停留提示", "Show per-harness cache timer"),
+              (checked) => handlePrefsPatch({ showCacheTimer: checked }),
+            ),
+          }),
+          renderCacheHarnessesPanel(),
+          h(Row, {
+            title: t("无操作 1 分钟自动暂停", "Auto-pause after 1 min idle"),
+            description: t(
+              "连续 1 分钟没有鼠标移动、点击、手动滚动或对话框输入时暂停计时，直到下次用户动作恢复；大模型生成文本触发的自动滚动不算用户动作。",
+              "Pauses after 1 minute without mouse movement, clicks, manual scrolling, or composer input, resuming on the next user action. Auto-scrolling from LLM generation does not count.",
+            ),
+            control: renderSwitch(
+              prefs.inactivityPauseEnabled,
+              t("无操作 1 分钟自动暂停", "Auto-pause after 1 min idle"),
+              (checked) => handlePrefsPatch({ inactivityPauseEnabled: checked }),
+            ),
+          }),
+          h(Row, {
             title: t("无操作静置上限", "Max idle cap"),
             description: t(
-              "长时间未产生键盘、点击或滚动操作时自动截断单次停留区间，防止未锁屏虚增。",
-              "Caps unattended open sessions without input events to prevent unlocked-screen inflation.",
+              "关闭「无操作 1 分钟自动暂停」时的单次静置上限，防止未锁屏长时间虚增。",
+              "Fallback cap for unattended sessions when 1-minute auto-pause is off.",
             ),
             control: renderSelect(
               prefs.maxIdleCapMinutes,
@@ -1078,7 +1818,13 @@ const ScreenTimeUI = ((Logic, Storage) => {
             h(
               "div",
               { className: "t3x-st-diag-item" },
-              h("span", { className: "t3x-st-diag-label" }, t("活动定时器", "Active timers")),
+              h("span", { className: "t3x-st-diag-label" }, t("JS 定时器", "JS timers")),
+              h("span", { className: "t3x-st-diag-val" }, "0"),
+            ),
+            h(
+              "div",
+              { className: "t3x-st-diag-item" },
+              h("span", { className: "t3x-st-diag-label" }, t("连续动画", "Continuous anims")),
               h("span", { className: "t3x-st-diag-val" }, "0"),
             ),
             h(
