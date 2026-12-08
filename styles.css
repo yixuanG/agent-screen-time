@@ -67,6 +67,196 @@ html.dark .t3x-st-pill.is-active .t3x-st-pill-dot {
   background: #4ade80;
 }
 
+.t3x-st-pill-sep {
+  width: 1px;
+  height: 10px;
+  background: var(--border);
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+
+/* Zero-JS-timer C-flip screen-time stack: discrete 1ms visibility swaps + automatic pause dot */
+.t3x-st-time-stack {
+  display: inline-grid;
+  align-items: center;
+}
+
+.t3x-st-time-slot {
+  grid-area: 1 / 1;
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.t3x-st-pill-combined .t3x-st-time-slot {
+  gap: 5px;
+}
+
+.t3x-st-pill .t3x-st-time-slot.is-active .t3x-st-pill-dot {
+  background: #16a34a;
+}
+
+html.dark .t3x-st-pill .t3x-st-time-slot.is-active .t3x-st-pill-dot {
+  background: #4ade80;
+}
+
+.t3x-st-pill .t3x-st-time-slot.is-paused .t3x-st-pill-dot,
+html.dark .t3x-st-pill .t3x-st-time-slot.is-paused .t3x-st-pill-dot {
+  background: var(--muted-foreground);
+}
+
+/* Zero-JS-timer C-flip cache indicator: discrete 1ms visibility swaps only (zero continuous animations) */
+@keyframes t3x-st-flip-on {
+  from {
+    visibility: hidden;
+  }
+  to {
+    visibility: visible;
+  }
+}
+
+@keyframes t3x-st-flip-off {
+  from {
+    visibility: visible;
+  }
+  to {
+    visibility: hidden;
+  }
+}
+
+.t3x-st-cache-stack {
+  display: inline-grid;
+  align-items: center;
+}
+
+.t3x-st-cache-slot {
+  grid-area: 1 / 1;
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.t3x-st-cache-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+
+.t3x-st-cache-slot.is-warm .t3x-st-cache-dot {
+  background: #16a34a;
+}
+
+html.dark .t3x-st-cache-slot.is-warm .t3x-st-cache-dot {
+  background: #4ade80;
+}
+
+.t3x-st-cache-slot.is-soon {
+  color: #b45309;
+}
+
+.t3x-st-cache-slot.is-soon .t3x-st-cache-dot {
+  background: #d97706;
+}
+
+html.dark .t3x-st-cache-slot.is-soon {
+  color: #fcd34d;
+}
+
+html.dark .t3x-st-cache-slot.is-soon .t3x-st-cache-dot {
+  background: #fbbf24;
+}
+
+.t3x-st-cache-slot.is-expired .t3x-st-cache-dot {
+  background: transparent;
+  border: 1.5px solid var(--muted-foreground);
+}
+
+.t3x-st-cache-slot.is-best-effort .t3x-st-cache-dot {
+  background: transparent;
+  border: 1.5px dashed var(--muted-foreground);
+}
+
+.t3x-st-cache-slot.is-uncertain .t3x-st-cache-dot {
+  background: transparent;
+  border: 1.5px dashed #d97706;
+}
+
+html.dark .t3x-st-cache-slot.is-uncertain .t3x-st-cache-dot {
+  border-color: #fbbf24;
+}
+
+/* Settings: Per-Harness Cache TTL Overrides */
+.t3x-st-cache-harnesses {
+  margin: 4px 0 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--t3x-st-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.t3x-st-cache-harnesses-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.t3x-st-cache-harnesses-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.t3x-st-cache-harnesses-sub {
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+.t3x-st-cache-harness-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.t3x-st-cache-harness-info {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.t3x-st-cache-harness-title-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.t3x-st-cache-harness-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.t3x-st-cache-harness-hint {
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
 /* Toolbar & Segmented Tabs */
 .t3x-st-toolbar {
   display: flex;
@@ -407,11 +597,17 @@ html.dark .t3x-st-progress-fill {
 
 .t3x-st-diagnostics {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   margin-top: 8px;
   padding-top: 10px;
   border-top: 1px solid var(--border);
+}
+
+@media (max-width: 520px) {
+  .t3x-st-diagnostics {
+    grid-template-columns: 1fr;
+  }
 }
 
 .t3x-st-diag-item {

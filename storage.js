@@ -13,6 +13,9 @@ const ScreenTimeStorage = ((Logic) => {
   const DEFAULT_PREFS = Object.freeze({
     trackingEnabled: true,
     showCornerPill: false,
+    inactivityPauseEnabled: Logic.DEFAULT_INACTIVITY_PAUSE_ENABLED,
+    showCacheTimer: Logic.DEFAULT_SHOW_CACHE_TIMER,
+    cacheTtlOverrides: Object.freeze({}),
     retentionDays: Logic.DEFAULT_RETENTION_DAYS,
     maxIdleCapMinutes: Logic.DEFAULT_IDLE_CAP_MINUTES,
   });
@@ -932,6 +935,18 @@ const ScreenTimeStorage = ((Logic) => {
     return t.length > 0 ? t : null;
   }
 
+  function clonePrefs(p) {
+    return {
+      trackingEnabled: p.trackingEnabled,
+      showCornerPill: p.showCornerPill,
+      inactivityPauseEnabled: p.inactivityPauseEnabled,
+      showCacheTimer: p.showCacheTimer,
+      cacheTtlOverrides: Logic.sanitizeCacheTtlOverrides(p.cacheTtlOverrides),
+      retentionDays: p.retentionDays,
+      maxIdleCapMinutes: p.maxIdleCapMinutes,
+    };
+  }
+
   function sanitizePrefs(raw) {
     const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
     return {
@@ -943,6 +958,15 @@ const ScreenTimeStorage = ((Logic) => {
         typeof src.showCornerPill === "boolean"
           ? src.showCornerPill
           : DEFAULT_PREFS.showCornerPill,
+      inactivityPauseEnabled:
+        typeof src.inactivityPauseEnabled === "boolean"
+          ? src.inactivityPauseEnabled
+          : DEFAULT_PREFS.inactivityPauseEnabled,
+      showCacheTimer:
+        typeof src.showCacheTimer === "boolean"
+          ? src.showCacheTimer
+          : DEFAULT_PREFS.showCacheTimer,
+      cacheTtlOverrides: Logic.sanitizeCacheTtlOverrides(src.cacheTtlOverrides),
       retentionDays: Logic.VALID_RETENTION_DAYS.includes(src.retentionDays)
         ? src.retentionDays
         : DEFAULT_PREFS.retentionDays,
@@ -957,6 +981,9 @@ const ScreenTimeStorage = ((Logic) => {
     return (
       a.trackingEnabled === b.trackingEnabled &&
       a.showCornerPill === b.showCornerPill &&
+      a.inactivityPauseEnabled === b.inactivityPauseEnabled &&
+      a.showCacheTimer === b.showCacheTimer &&
+      Logic.cacheTtlOverridesEqual(a.cacheTtlOverrides, b.cacheTtlOverrides) &&
       a.retentionDays === b.retentionDays &&
       a.maxIdleCapMinutes === b.maxIdleCapMinutes
     );
@@ -974,7 +1001,7 @@ const ScreenTimeStorage = ((Logic) => {
       state.lastFailedPrefs &&
       prefsEqual(sanitized, state.lastFailedPrefs)
     ) {
-      return { ...state.lastConfirmedPrefs };
+      return clonePrefs(state.lastConfirmedPrefs);
     }
     return sanitized;
   }
@@ -987,6 +1014,16 @@ const ScreenTimeStorage = ((Logic) => {
         typeof p.trackingEnabled === "boolean" ? p.trackingEnabled : current.trackingEnabled,
       showCornerPill:
         typeof p.showCornerPill === "boolean" ? p.showCornerPill : current.showCornerPill,
+      inactivityPauseEnabled:
+        typeof p.inactivityPauseEnabled === "boolean"
+          ? p.inactivityPauseEnabled
+          : current.inactivityPauseEnabled,
+      showCacheTimer:
+        typeof p.showCacheTimer === "boolean" ? p.showCacheTimer : current.showCacheTimer,
+      cacheTtlOverrides:
+        p.cacheTtlOverrides && typeof p.cacheTtlOverrides === "object" && !Array.isArray(p.cacheTtlOverrides)
+          ? p.cacheTtlOverrides
+          : current.cacheTtlOverrides,
       retentionDays: Logic.VALID_RETENTION_DAYS.includes(p.retentionDays)
         ? p.retentionDays
         : current.retentionDays,
@@ -1003,7 +1040,7 @@ const ScreenTimeStorage = ((Logic) => {
       safeStorageGet(storage, KEY_PREFS, null) !== null;
 
     if (unchanged) {
-      return Promise.resolve({ prefs: { ...next }, ok: true });
+      return Promise.resolve({ prefs: clonePrefs(next), ok: true });
     }
 
     const writeState = getSharedDeleteState(storage, true);
@@ -1013,37 +1050,37 @@ const ScreenTimeStorage = ((Logic) => {
         !writeState.lastConfirmedPrefs ||
         (!(writeState.prefsPendingCount > 0) && !writeState.prefsWriteFailed)
       ) {
-        writeState.lastConfirmedPrefs = { ...current };
+        writeState.lastConfirmedPrefs = clonePrefs(current);
       }
       writeState.prefsSeq = (writeState.prefsSeq || 0) + 1;
       seq = writeState.prefsSeq;
       writeState.prefsPendingCount = (writeState.prefsPendingCount || 0) + 1;
     }
 
-    return safeStorageSet(storage, KEY_PREFS, next).then(
+    return safeStorageSet(storage, KEY_PREFS, clonePrefs(next)).then(
       () => {
         if (writeState) {
           writeState.prefsPendingCount = Math.max(0, (writeState.prefsPendingCount || 1) - 1);
           if (seq >= (writeState.lastConfirmedPrefsSeq || 0)) {
             writeState.lastConfirmedPrefsSeq = seq;
-            writeState.lastConfirmedPrefs = { ...next };
+            writeState.lastConfirmedPrefs = clonePrefs(next);
             writeState.prefsWriteFailed = false;
             writeState.lastFailedPrefs = null;
           }
           emitChange(storage);
         }
-        return { prefs: { ...next }, ok: true };
+        return { prefs: clonePrefs(next), ok: true };
       },
       () => {
         if (writeState) {
           writeState.prefsPendingCount = Math.max(0, (writeState.prefsPendingCount || 1) - 1);
           if (seq >= (writeState.lastConfirmedPrefsSeq || 0) && seq === writeState.prefsSeq) {
             writeState.prefsWriteFailed = true;
-            writeState.lastFailedPrefs = { ...next };
+            writeState.lastFailedPrefs = clonePrefs(next);
             emitChange(storage);
           }
         }
-        return { prefs: { ...next }, ok: false };
+        return { prefs: clonePrefs(next), ok: false };
       },
     );
   }
@@ -2307,6 +2344,40 @@ const ScreenTimeStorage = ((Logic) => {
     }
   }
 
+  /**
+   * Sum saved foreground screen time (ms) for a single thread across all indexed days
+   * (optionally excluding `excludeDayKey`, e.g. today, when caller reads today's bucket separately).
+   * Fast targeted read: inspects ONLY `raw.threads[threadKey].ms` without deep-cloning every bucket.
+   * Pure synchronous in-memory read; zero writes, zero mutations, zero throws.
+   */
+  function getThreadSavedMs(storage, threadKey, excludeDayKey) {
+    try {
+      if (!storage || typeof threadKey !== "string" || !threadKey) return 0;
+      const idx = getIndex(storage);
+      let sum = 0;
+      for (const d of idx.days) {
+        if (excludeDayKey && d === excludeDayKey) continue;
+        const raw = safeStorageGet(storage, dayStorageKey(d), null);
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+        const threads = raw.threads;
+        if (!threads || typeof threads !== "object" || Array.isArray(threads)) continue;
+        const entry = Logic.safeGetOwn(threads, threadKey);
+        if (
+          entry &&
+          typeof entry === "object" &&
+          !Array.isArray(entry) &&
+          Number.isFinite(entry.ms) &&
+          entry.ms > 0
+        ) {
+          sum += Math.round(entry.ms);
+        }
+      }
+      return sum;
+    } catch {
+      return 0;
+    }
+  }
+
   function loadAllData(storage) {
     const index = getIndex(storage);
     const buckets = {};
@@ -2329,6 +2400,7 @@ const ScreenTimeStorage = ((Logic) => {
     MAX_META_ENTRIES,
     MIN_SCAN_DAYS,
     DEFAULT_PREFS,
+    prefsEqual,
     dayStorageKey,
     getPrefs,
     setPrefs,
@@ -2337,6 +2409,7 @@ const ScreenTimeStorage = ((Logic) => {
     beginRetentionConfirm,
     getIndex,
     getDayBucket,
+    getThreadSavedMs,
     getMetaMap,
     commitSpan,
     upsertThreadMeta,

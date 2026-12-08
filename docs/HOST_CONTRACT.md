@@ -10,7 +10,7 @@ Reference notes verified directly against `ZiHao256/t3code-extensions` (`main`, 
 - **Important**: `deactivate(rec)` sets `rec.life.alive = false` *before* calling disposers. Any `host.storage.set()` called inside a disposer rejects (`"The extension is disabled"`). Always flush active spans on UI/DOM transitions (`blur`, `visibilitychange`, `pagehide`, `beforeunload`, `threadKey` change, `chat.overlay` unmount) while `life.alive === true`, and catch/ignore rejected promises during teardown.
 
 ## `chat.overlay` Props
-`threadKey`, `environmentId`, `projectId`, `embedded` (`true` for side chat), `awaiting` (`"approval" | "input" | null`), `working`, `error`, `runStatus`, `providerInstanceId`, `driver`, `providers`, `model`, `subagents`, `context` (`{ usedTokens, maxTokens, usedPercentage, autoCompactThreshold } | null`), `compacting`.
+`threadKey`, `environmentId`, `projectId`, `embedded` (`true` for side chat), `awaiting` (`"approval" | "input" | null`), `working`, `error`, `runStatus`, `providerInstanceId`, `driver`, `providers` (`Array<{ instanceId, driver, displayName, enabled, status, models }>`), `model`, `subagents`, `context` (`{ usedTokens, totalProcessedTokens, maxTokens, usedPercentage, autoCompactThreshold, inputTokens, cachedInputTokens, lastCachedInputTokens, outputTokens, compactsAutomatically, updatedAt } | null` — note `hC()` sets `compactsAutomatically: true` and `totalProcessedTokens: null` on the live `tokenUsage` branch, whereas `mC()` post-compaction snapshots populate `totalProcessedTokens` with `beforeTokenCount` and null out breakdown fields), `compacting`.
 
 ## `host.storage`
 - `get(key, fallback)` — synchronous read from host in-memory cache.
@@ -19,6 +19,7 @@ Reference notes verified directly against `ZiHao256/t3code-extensions` (`main`, 
 - `use(key, fallback)` — React hook backed by `useSyncExternalStore`.
 
 ## `host.agent` (`permissions: ["agent"]`, `apiVersion: 7`)
+- `providers()` -> `Array<{ instanceId, driver, name, enabled, status, models }>` (configured provider instances from the active environment)
 - `useThreads({ allEnvironments: true })` -> `Array<{ environmentId, threadId, projectId, title, instanceId, model, runtimeMode, interactionMode, running, lastError, lastRunCompletedAt, archived, needs, branch, runStatus, lastRunStatus, runStartedAt, limitResetAt, updatedAt, lastVisitedAt, pinned, settled, snoozedUntil, child }>`
 - `useProjects({ allEnvironments: true })` -> `Array<{ environmentId, projectId, title, scratch }>`
 - `open({ environmentId, threadId })` -> sets `location.hash = "#/" + encodeURIComponent(environmentId) + "/" + encodeURIComponent(threadId)`.

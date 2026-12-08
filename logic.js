@@ -5,8 +5,17 @@
 const ScreenTimeLogic = (() => {
   const DEFAULT_MIN_SPAN_MS = 500;
   const DEFAULT_SLEEP_DRIFT_MS = 5000;
-  const DEFAULT_ACTIVITY_THROTTLE_MS = 10000;
+  const DEFAULT_ACTIVITY_THROTTLE_MS = 0;
   const DEFAULT_CHECKPOINT_MS = 300000; // 5 min timer-free checkpoint on events
+  const DEFAULT_INACTIVITY_PAUSE_MS = 60000; // 1 min auto-pause without user actions
+  const DEFAULT_INACTIVITY_PAUSE_ENABLED = true;
+  const DEFAULT_SHOW_CACHE_TIMER = false;
+  const DEFAULT_CACHE_ANCHOR_MARGIN_MS = 60000; // conservative margin when anchor is turn/stream end
+  const MAX_CACHE_SCHEDULE_SLOTS = 16;
+  const MAX_SCREEN_TIME_SLOTS = 96;
+  const MAX_CACHE_TTL_OVERRIDE_MINUTES = 1440;
+  const MAX_CACHE_TTL_OVERRIDE_ENTRIES = 64;
+  const FORBIDDEN_OVERRIDE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
   const VALID_IDLE_CAP_MINUTES = Object.freeze([15, 30, 60, 120]);
   const DEFAULT_IDLE_CAP_MINUTES = 30;
   const VALID_RETENTION_DAYS = Object.freeze([30, 90, 365, 0]);
@@ -16,7 +25,24 @@ const ScreenTimeLogic = (() => {
   const FORMULA_PREFIX_RE = /^(?:\s*[=+\-@]|[\t\r])/;
   const MAX_SPLIT_STEPS = 100000;
   const MAX_ALL_RANGE_DAYS = 3660;
-  const RESERVED_NON_THREAD_ROUTES = new Set(["settings", "draft", "usage"]);
+  const RESERVED_NON_THREAD_ROUTES = new Set([
+    "settings",
+    "draft",
+    "usage",
+    "projects",
+    "threads",
+    "linked",
+    "workflows",
+    "pull-requests",
+    "issues",
+    "new",
+    "welcome",
+    "pair",
+    "guest",
+    "connect",
+    "connect-agent",
+    "approve-agent",
+  ]);
   const HAS_OWN = Object.prototype.hasOwnProperty;
 
   function hasOwn(obj, key) {
@@ -575,6 +601,27 @@ const ScreenTimeLogic = (() => {
       return DEFAULT_IDLE_CAP_MINUTES * 60000;
     }
 
+    function resolveInactivityPauseMs(rawMs) {
+      if (rawMs === 0 || rawMs === false || rawMs === null || rawMs === undefined) return 0;
+      if (Number.isFinite(rawMs) && rawMs > 0) return Math.round(rawMs);
+      return 0;
+    }
+
+    function effectiveIdleMs() {
+      if (inactivityPauseMs > 0 && capMs > 0) {
+        return Math.min(inactivityPauseMs, capMs);
+      }
+      return inactivityPauseMs > 0 ? inactivityPauseMs : capMs;
+    }
+
+    function isInactivityPauseDriven() {
+      return inactivityPauseMs > 0 && (capMs === 0 || inactivityPauseMs <= capMs);
+    }
+
+    function idleCloseReason() {
+      return isInactivityPauseDriven() ? "inactivity_pause" : "idle_capped";
+    }
+
     function normalizeRoute(rawRoute) {
       if (rawRoute === null || rawRoute === undefined) return null;
       if (typeof rawRoute !== "object" || Array.isArray(rawRoute)) {
@@ -627,11 +674,22 @@ const ScreenTimeLogic = (() => {
     }
 
     let capMs = resolveCapMs(opts.maxIdleCapMinutes, opts.idleCapMs);
+    let inactivityPauseMs = resolveInactivityPauseMs(opts.inactivityPauseMs);
     let lastHumanMono = null;
     let lastTargetKey = null;
     // Identity of the newest valid target. Like lastTargetKey it survives clearTarget, so a
     // remount can be recognised as the same conversation even when its key changed.
     let lastTargetIdentity = null;
+    // Tracks an in-place inactivity pause on the current focused/visible thread so resuming
+    // before the long-session cap (`capMs`) continues the same visit instead of inflating visits.
+    let pausedVisitKey = null;
+    let pausedVisitContinued = false;
+    let spanSeq = 0;
+
+    function clearPausedVisit() {
+      pausedVisitKey = null;
+      pausedVisitContinued = false;
+    }
 
     function rememberLastTarget(identity) {
       lastTargetKey = identity.key;
@@ -707,6 +765,7 @@ const ScreenTimeLogic = (() => {
         lastHumanMono = effActivity;
       }
       state.openSpan = {
+        id: ++spanSeq,
         key: state.target.key,
         identity: { ...state.target },
         model: state.model,
@@ -723,17 +782,18 @@ const ScreenTimeLogic = (() => {
       if (!span) return false;
       state.openSpan = null;
 
-      if (capMs > 0 && rawEndMono - span.lastActivityMono >= capMs) {
+      const idleLimit = effectiveIdleMs();
+      if (idleLimit > 0 && rawEndMono - span.lastActivityMono >= idleLimit) {
         state.awaitingHumanResume = true;
       }
 
       let endMono = Math.max(span.startMono, rawEndMono);
       let finalReason = reason;
 
-      if (capMs > 0 && rawEndMono - span.lastActivityMono > capMs) {
-        endMono = Math.max(span.startMono, Math.min(endMono, span.lastActivityMono + capMs));
+      if (idleLimit > 0 && rawEndMono - span.lastActivityMono > idleLimit) {
+        endMono = Math.max(span.startMono, Math.min(endMono, span.lastActivityMono + idleLimit));
         if (!preserveReasonOnCap) {
-          finalReason = "idle_capped";
+          finalReason = idleCloseReason();
         }
       }
 
@@ -758,12 +818,13 @@ const ScreenTimeLogic = (() => {
     }
 
     /**
-     * Unified discontinuity + 5-min timer-free checkpoint observer.
+     * Unified discontinuity + inactivity auto-pause + 5-min timer-free checkpoint observer.
      * Runs at the beginning of every public state mutation / activity call (except dispose).
      */
     function observe(wall, mono) {
       if (state.disposed || !state.openSpan) return;
       const span = state.openSpan;
+      const idleLimit = effectiveIdleMs();
 
       const currentOffset = wall - mono;
       const isMonoBackward = mono < span.lastSeenMono;
@@ -775,10 +836,11 @@ const ScreenTimeLogic = (() => {
         if (!isMonoBackward) {
           const currentIdleAge = Math.max(0, mono - prevActivityMono);
           const closeEnd =
-            capMs > 0 ? Math.min(span.lastSeenMono, prevActivityMono + capMs) : span.lastSeenMono;
+            idleLimit > 0 ? Math.min(span.lastSeenMono, prevActivityMono + idleLimit) : span.lastSeenMono;
           const committed = closeOpenSpan(closeEnd, "clock_jump", true);
-          if (capMs > 0 && currentIdleAge >= capMs) {
+          if (idleLimit > 0 && currentIdleAge >= idleLimit) {
             state.awaitingHumanResume = true;
+            clearPausedVisit();
             return;
           }
           if (isEligible()) {
@@ -789,11 +851,12 @@ const ScreenTimeLogic = (() => {
 
         const ageBeforeJump = Math.max(0, span.lastSeenMono - prevActivityMono);
         const closeEnd =
-          capMs > 0 ? Math.min(span.lastSeenMono, prevActivityMono + capMs) : span.lastSeenMono;
+          idleLimit > 0 ? Math.min(span.lastSeenMono, prevActivityMono + idleLimit) : span.lastSeenMono;
         const committed = closeOpenSpan(closeEnd, "clock_jump", true);
         lastHumanMono = mono - ageBeforeJump;
-        if (capMs > 0 && ageBeforeJump >= capMs) {
+        if (idleLimit > 0 && ageBeforeJump >= idleLimit) {
           state.awaitingHumanResume = true;
+          clearPausedVisit();
           return;
         }
         if (isEligible()) {
@@ -804,20 +867,47 @@ const ScreenTimeLogic = (() => {
 
       span.lastSeenMono = mono;
 
+      // Inactivity auto-pause / idle-cap expiry: close immediately once past the active idle limit
+      // even before the 5-min checkpoint so non-human events can never extend or revive an idle span.
+      if (idleLimit > 0 && mono - span.lastActivityMono > idleLimit) {
+        const preservedActivityMono = span.lastActivityMono;
+        const wasContinuation = span.continuation;
+        const pausedKey = span.key;
+        const closeEnd = preservedActivityMono + idleLimit;
+        const committed = closeOpenSpan(closeEnd, idleCloseReason(), true);
+        state.awaitingHumanResume = true;
+        if (isInactivityPauseDriven()) {
+          pausedVisitKey = pausedKey;
+          pausedVisitContinued = Boolean(wasContinuation || committed);
+        } else {
+          clearPausedVisit();
+        }
+        return;
+      }
+
       if (mono - span.startMono >= checkpointMs) {
         const preservedActivityMono = span.lastActivityMono;
         const wasContinuation = span.continuation;
-        const exceededCap = capMs > 0 && mono - preservedActivityMono >= capMs;
-        const closeEnd = exceededCap ? Math.min(mono, preservedActivityMono + capMs) : mono;
+        const pausedKey = span.key;
+        const exceededCap = idleLimit > 0 && mono - preservedActivityMono >= idleLimit;
+        const closeEnd = exceededCap ? Math.min(mono, preservedActivityMono + idleLimit) : mono;
         const closeReason =
-          capMs > 0 && mono - preservedActivityMono > capMs ? "idle_capped" : "checkpoint";
+          idleLimit > 0 && mono - preservedActivityMono > idleLimit
+            ? idleCloseReason()
+            : "checkpoint";
         const committed = closeOpenSpan(closeEnd, closeReason, true);
         if (exceededCap) {
           state.awaitingHumanResume = true;
+          if (isInactivityPauseDriven()) {
+            pausedVisitKey = pausedKey;
+            pausedVisitContinued = Boolean(wasContinuation || committed);
+          } else {
+            clearPausedVisit();
+          }
           return;
         }
         // Preserve lastActivityMono so non-human events never grant fresh human time;
-        // human noteActivity immediately splits into a fresh visit with lastActivityMono = mono.
+        // human noteActivity immediately splits into a fresh visit when idle cap elapsed.
         if (isEligible()) {
           openNewSpan(wall, mono, wasContinuation || committed, preservedActivityMono);
         }
@@ -826,6 +916,7 @@ const ScreenTimeLogic = (() => {
 
     function syncEligibilityOnEnable(wall, mono) {
       if (isEligible() && !state.openSpan) {
+        clearPausedVisit();
         lastHumanMono = mono;
         openNewSpan(wall, mono, false, mono);
       }
@@ -833,8 +924,9 @@ const ScreenTimeLogic = (() => {
 
     function syncEligibilityPreservingIdle(wall, mono) {
       if (!isEligible() || state.openSpan) return;
+      const idleLimit = effectiveIdleMs();
       if (lastHumanMono !== null && mono >= lastHumanMono) {
-        if (capMs > 0 && mono - lastHumanMono >= capMs) {
+        if (idleLimit > 0 && mono - lastHumanMono >= idleLimit) {
           state.awaitingHumanResume = true;
           return;
         }
@@ -860,6 +952,7 @@ const ScreenTimeLogic = (() => {
         if (state.openSpan) {
           closeOpenSpan(ts.mono, "target_clear", false);
         }
+        clearPausedVisit();
         state.ownerId = null;
         state.target = null;
         state.model = null;
@@ -902,15 +995,13 @@ const ScreenTimeLogic = (() => {
           closeOpenSpan(ts.mono, "target_change", false);
         }
         state.model = nextModel;
-        if (isSameThreadRemount) {
-          syncEligibilityPreservingIdle(ts.wall, ts.mono);
-          return;
+        if (!isSameThreadRemount) {
+          clearPausedVisit();
         }
-        state.awaitingHumanResume = false;
-        lastHumanMono = ts.mono;
-        if (isEligible()) {
-          openNewSpan(ts.wall, ts.mono, false, ts.mono);
-        }
+        // Route/target changes alone are not human input: preserve awaitingHumanResume and
+        // remaining idle age across programmatic navigation; genuine user clicks/shortcuts
+        // clear the idle latch and refresh lastHumanMono via noteActivity().
+        syncEligibilityPreservingIdle(ts.wall, ts.mono);
         return;
       }
 
@@ -923,9 +1014,13 @@ const ScreenTimeLogic = (() => {
         if (state.openSpan) {
           const prevActivity = state.openSpan.lastActivityMono;
           const wasContinuation = state.openSpan.continuation;
+          const prevKey = state.openSpan.key;
           const committed = closeOpenSpan(ts.mono, "model_change", false);
           if (isEligible()) {
             openNewSpan(ts.wall, ts.mono, wasContinuation || committed, prevActivity);
+          } else if (state.awaitingHumanResume && isInactivityPauseDriven()) {
+            pausedVisitKey = prevKey;
+            pausedVisitContinued = Boolean(wasContinuation || committed);
           }
         }
       } else if (isEligible() && !state.openSpan) {
@@ -966,6 +1061,7 @@ const ScreenTimeLogic = (() => {
       if (state.openSpan) {
         closeOpenSpan(ts.mono, "target_clear", false);
       }
+      clearPausedVisit();
       state.ownerId = null;
       state.target = null;
       state.model = null;
@@ -985,9 +1081,13 @@ const ScreenTimeLogic = (() => {
       if (state.openSpan) {
         const prevActivity = state.openSpan.lastActivityMono;
         const wasContinuation = state.openSpan.continuation;
+        const prevKey = state.openSpan.key;
         const committed = closeOpenSpan(ts.mono, "model_change", false);
         if (isEligible()) {
           openNewSpan(ts.wall, ts.mono, wasContinuation || committed, prevActivity);
+        } else if (state.awaitingHumanResume && isInactivityPauseDriven()) {
+          pausedVisitKey = prevKey;
+          pausedVisitContinued = Boolean(wasContinuation || committed);
         }
       }
     }
@@ -1011,6 +1111,7 @@ const ScreenTimeLogic = (() => {
 
       if (!isEligible()) {
         if (state.openSpan) closeOpenSpan(ts.mono, "blur", false);
+        if (!next) clearPausedVisit();
       } else if (!wasFocused && next) {
         syncEligibilityOnEnable(ts.wall, ts.mono);
       } else {
@@ -1033,6 +1134,7 @@ const ScreenTimeLogic = (() => {
       state.visible = next;
       if (!isEligible()) {
         if (state.openSpan) closeOpenSpan(ts.mono, "hidden", false);
+        if (!next) clearPausedVisit();
       } else if (!wasVisible && next) {
         syncEligibilityOnEnable(ts.wall, ts.mono);
       } else {
@@ -1055,6 +1157,7 @@ const ScreenTimeLogic = (() => {
       state.enabled = next;
       if (!isEligible()) {
         if (state.openSpan) closeOpenSpan(ts.mono, "disabled", false);
+        if (!next) clearPausedVisit();
       } else if (!wasEnabled && next) {
         syncEligibilityOnEnable(ts.wall, ts.mono);
       } else {
@@ -1068,9 +1171,11 @@ const ScreenTimeLogic = (() => {
       if (!ts) return;
       observe(ts.wall, ts.mono);
 
-      state.suspended = Boolean(suspended);
+      const next = Boolean(suspended);
+      state.suspended = next;
       if (!isEligible()) {
         if (state.openSpan) closeOpenSpan(ts.mono, "suspended", false);
+        if (next) clearPausedVisit();
       } else {
         syncEligibilityPreservingIdle(ts.wall, ts.mono);
       }
@@ -1089,6 +1194,9 @@ const ScreenTimeLogic = (() => {
         (state.openSpan && !isRouteCompatibleWithTarget(state.route, state.openSpan.identity))
       ) {
         if (state.openSpan) closeOpenSpan(ts.mono, "route_leave", false);
+        if (!state.routeActive || (state.target && !isRouteCompatibleWithTarget(state.route, state.target))) {
+          clearPausedVisit();
+        }
       }
       if (isEligible()) {
         syncEligibilityPreservingIdle(ts.wall, ts.mono);
@@ -1099,38 +1207,105 @@ const ScreenTimeLogic = (() => {
       setRoute(routeActive ? null : { kind: "non_thread" }, nowWall, nowMono);
     }
 
+    function closeOnIdlePolicyChange(mono, nextCapMs, nextPauseMs) {
+      if (!state.openSpan) return;
+      const oldIdle = effectiveIdleMs();
+      const nextIdle =
+        nextPauseMs > 0 && nextCapMs > 0
+          ? Math.min(nextPauseMs, nextCapMs)
+          : nextPauseMs > 0
+            ? nextPauseMs
+            : nextCapMs;
+      const idleAge = mono - state.openSpan.lastActivityMono;
+      const oldExpired = oldIdle > 0 && idleAge >= oldIdle;
+      const nextExpired = nextIdle > 0 && idleAge >= nextIdle;
+      if (!oldExpired && !nextExpired) return;
+
+      const span = state.openSpan;
+      const wasContinuation = span.continuation;
+      const pausedKey = span.key;
+      const closeEnd = oldExpired ? Math.min(mono, span.lastActivityMono + oldIdle) : mono;
+      const nextPauseDriven = nextPauseMs > 0 && (nextCapMs === 0 || nextPauseMs <= nextCapMs);
+      const reason = oldExpired
+        ? idleCloseReason()
+        : nextPauseDriven
+          ? "inactivity_pause"
+          : "idle_capped";
+      const committed = closeOpenSpan(closeEnd, reason, true);
+      state.awaitingHumanResume = true;
+      if (oldExpired ? isInactivityPauseDriven() : nextPauseDriven) {
+        pausedVisitKey = pausedKey;
+        pausedVisitContinued = Boolean(wasContinuation || committed);
+      } else {
+        clearPausedVisit();
+      }
+    }
+
     function setIdleCapMinutes(minutes, nowWall, nowMono) {
       if (state.disposed) return;
+      const nextCapMs = resolveCapMs(minutes, undefined);
       const ts = resolveTimestamps(nowWall, nowMono);
-      if (ts) observe(ts.wall, ts.mono);
-      capMs = resolveCapMs(minutes, undefined);
+      if (ts) {
+        observe(ts.wall, ts.mono);
+        closeOnIdlePolicyChange(ts.mono, nextCapMs, inactivityPauseMs);
+      }
+      capMs = nextCapMs;
+    }
+
+    function setInactivityPauseMs(ms, nowWall, nowMono) {
+      if (state.disposed) return;
+      const nextPauseMs = resolveInactivityPauseMs(ms);
+      const ts = resolveTimestamps(nowWall, nowMono);
+      if (ts) {
+        observe(ts.wall, ts.mono);
+        closeOnIdlePolicyChange(ts.mono, capMs, nextPauseMs);
+      }
+      inactivityPauseMs = nextPauseMs;
     }
 
     function noteActivity(nowWall, nowMono) {
       if (state.disposed) return;
+      if (!state.focused || !state.visible) return;
       const ts = resolveTimestamps(nowWall, nowMono);
       if (!ts) return;
       observe(ts.wall, ts.mono);
 
+      const prevHumanMono = lastHumanMono;
       const wasSuspended = state.suspended;
       const wasAwaiting = state.awaitingHumanResume;
+      const exceededSessionCap =
+        capMs > 0 && prevHumanMono !== null && ts.mono >= prevHumanMono && ts.mono - prevHumanMono >= capMs;
+      const sameVisitResume =
+        !wasSuspended &&
+        pausedVisitKey !== null &&
+        state.target !== null &&
+        state.target.key === pausedVisitKey &&
+        !exceededSessionCap;
+      const resumedContinuation = sameVisitResume ? pausedVisitContinued : false;
+
       lastHumanMono = ts.mono;
+      clearPausedVisit();
       if (wasSuspended) state.suspended = false;
       if (wasAwaiting) state.awaitingHumanResume = false;
       if ((wasSuspended || wasAwaiting) && isEligible() && !state.openSpan) {
-        openNewSpan(ts.wall, ts.mono, false, ts.mono);
+        openNewSpan(ts.wall, ts.mono, resumedContinuation, ts.mono);
         return;
       }
 
       if (!state.openSpan) return;
 
-      // Split idle gap BEFORE updating lastActivityMono so returning after long idle never wipes out the idle cap
-      if (capMs > 0 && ts.mono - state.openSpan.lastActivityMono > capMs) {
-        const cappedEnd = state.openSpan.lastActivityMono + capMs;
-        closeOpenSpan(cappedEnd, "idle_capped", true);
+      const idleLimit = effectiveIdleMs();
+      // Split idle gap BEFORE updating lastActivityMono so returning after idle never wipes out the pause/cap
+      if (idleLimit > 0 && ts.mono - state.openSpan.lastActivityMono > idleLimit) {
+        const prevActivity = state.openSpan.lastActivityMono;
+        const wasContinuation = state.openSpan.continuation;
+        const cappedEnd = prevActivity + idleLimit;
+        const committed = closeOpenSpan(cappedEnd, idleCloseReason(), true);
         state.awaitingHumanResume = false;
+        const longCapExceeded = capMs > 0 && ts.mono - prevActivity >= capMs;
+        const nextCont = isInactivityPauseDriven() && !longCapExceeded ? wasContinuation || committed : false;
         if (isEligible()) {
-          openNewSpan(ts.wall, ts.mono, false, ts.mono);
+          openNewSpan(ts.wall, ts.mono, nextCont, ts.mono);
         }
         return;
       }
@@ -1138,6 +1313,40 @@ const ScreenTimeLogic = (() => {
       if (ts.mono - state.openSpan.lastActivityMono >= activityThrottleMs) {
         state.openSpan.lastActivityMono = ts.mono;
       }
+    }
+
+    function isWindowActive() {
+      return !state.disposed && state.focused && state.visible;
+    }
+
+    function isAwaitingHumanResume() {
+      return !state.disposed && state.awaitingHumanResume;
+    }
+
+    function isIdlePaused(nowMono) {
+      if (
+        state.disposed ||
+        !state.enabled ||
+        !state.focused ||
+        !state.visible ||
+        state.suspended ||
+        !state.target ||
+        !isRouteCompatibleWithTarget(state.route, state.target)
+      ) {
+        return false;
+      }
+      if (state.awaitingHumanResume) return true;
+      if (!state.openSpan) return false;
+      const idleLimit = effectiveIdleMs();
+      if (idleLimit <= 0) return false;
+      const mono =
+        nowMono !== undefined
+          ? nowMono
+          : typeof performance !== "undefined" && typeof performance.now === "function"
+            ? performance.now()
+            : state.openSpan.lastSeenMono;
+      if (!Number.isFinite(mono)) return false;
+      return mono - state.openSpan.lastActivityMono >= idleLimit;
     }
 
     function flush(reason, nowWall, nowMono) {
@@ -1149,16 +1358,21 @@ const ScreenTimeLogic = (() => {
 
       const prevActivity = state.openSpan.lastActivityMono;
       const wasContinuation = state.openSpan.continuation;
+      const prevKey = state.openSpan.key;
       const flushReason = typeof reason === "string" && reason ? reason : "flush";
       const committed = closeOpenSpan(ts.mono, flushReason, false);
       if (isEligible()) {
         openNewSpan(ts.wall, ts.mono, wasContinuation || committed, prevActivity);
+      } else if (state.awaitingHumanResume && isInactivityPauseDriven()) {
+        pausedVisitKey = prevKey;
+        pausedVisitContinued = Boolean(wasContinuation || committed);
       }
     }
 
     function dispose() {
       state.disposed = true;
       state.openSpan = null;
+      clearPausedVisit();
     }
 
     function getLiveElapsedMs(nowMono, keyFilter) {
@@ -1173,8 +1387,9 @@ const ScreenTimeLogic = (() => {
             ? performance.now()
             : state.openSpan.lastSeenMono;
       if (!Number.isFinite(mono) || mono <= state.openSpan.startMono) return 0;
+      const idleLimit = effectiveIdleMs();
       const effectiveEnd =
-        capMs > 0 ? Math.min(mono, state.openSpan.lastActivityMono + capMs) : mono;
+        idleLimit > 0 ? Math.min(mono, state.openSpan.lastActivityMono + idleLimit) : mono;
       return Math.max(0, Math.round(effectiveEnd - state.openSpan.startMono));
     }
 
@@ -1194,8 +1409,9 @@ const ScreenTimeLogic = (() => {
       if (!Number.isFinite(wall) || !Number.isFinite(mono) || mono <= span.startMono) {
         return 0;
       }
+      const idleLimit = effectiveIdleMs();
       const effectiveEndMono =
-        capMs > 0 ? Math.min(mono, span.lastActivityMono + capMs) : mono;
+        idleLimit > 0 ? Math.min(mono, span.lastActivityMono + idleLimit) : mono;
       const durationMs = Math.max(0, Math.round(effectiveEndMono - span.startMono));
       if (durationMs <= 0) return 0;
 
@@ -1215,6 +1431,8 @@ const ScreenTimeLogic = (() => {
     function getState() {
       return {
         ...state,
+        inactivityPauseMs,
+        effectiveIdleMs: effectiveIdleMs(),
         route: state.route ? { ...state.route } : null,
         target: state.target ? { ...state.target } : null,
         openSpan: state.openSpan
@@ -1238,7 +1456,11 @@ const ScreenTimeLogic = (() => {
       setRoute,
       setRouteActive,
       setIdleCapMinutes,
+      setInactivityPauseMs,
       noteActivity,
+      isWindowActive,
+      isAwaitingHumanResume,
+      isIdlePaused,
       flush,
       dispose,
       getLiveElapsedMs,
@@ -1870,11 +2092,2440 @@ const ScreenTimeLogic = (() => {
     return lines.join("\r\n");
   }
 
+  // ---------------------------------------------------------------------------
+  // Per-Harness Prompt Cache Dwell & Freshness (Zero-JS-Timer C-Flip Schedule)
+  // ---------------------------------------------------------------------------
+
+  function sanitizeCacheTtlOverrideValue(val) {
+    if (val === "off" || val === "best_effort") return val;
+    if (
+      typeof val === "number" &&
+      Number.isFinite(val) &&
+      Math.trunc(val) === val &&
+      val >= 1 &&
+      val <= MAX_CACHE_TTL_OVERRIDE_MINUTES
+    ) {
+      return val;
+    }
+    return null;
+  }
+
+  function sanitizeCacheTtlOverrides(raw) {
+    const out = {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    let count = 0;
+    for (const [rawKey, rawVal] of Object.entries(raw)) {
+      if (count >= MAX_CACHE_TTL_OVERRIDE_ENTRIES) break;
+      if (typeof rawKey !== "string") continue;
+      const key = rawKey.trim();
+      if (!key || key.length > 128 || FORBIDDEN_OVERRIDE_KEYS.has(key)) continue;
+      const cleanVal = sanitizeCacheTtlOverrideValue(rawVal);
+      if (cleanVal !== null) {
+        safeSetOwn(out, key, cleanVal);
+        count += 1;
+      }
+    }
+    return out;
+  }
+
+  function cacheTtlOverridesEqual(a, b) {
+    const mapA = a && typeof a === "object" && !Array.isArray(a) ? a : {};
+    const mapB = b && typeof b === "object" && !Array.isArray(b) ? b : {};
+    const keysA = Object.keys(mapA);
+    const keysB = Object.keys(mapB);
+    if (keysA.length !== keysB.length) return false;
+    for (const k of keysA) {
+      if (!hasOwn(mapB, k) || safeGetOwn(mapA, k) !== safeGetOwn(mapB, k)) return false;
+    }
+    return true;
+  }
+
+  function normalizeModelKey(model) {
+    if (typeof model !== "string") return "";
+    return model.trim().toLowerCase();
+  }
+
+  function normalizeModelFamilySlug(model) {
+    const norm = normalizeModelKey(model);
+    if (!norm) return "";
+    const slashIdx = norm.lastIndexOf("/");
+    return slashIdx >= 0 ? norm.slice(slashIdx + 1).trim() : norm;
+  }
+
+  function classifyCacheFamily(driver, model, providerInstanceId) {
+    const slug = normalizeModelFamilySlug(model);
+    const drv = typeof driver === "string" ? driver.trim().toLowerCase() : "";
+    const inst = typeof providerInstanceId === "string" ? providerInstanceId.trim().toLowerCase() : "";
+
+    if (slug) {
+      if (/(?:^|[-_.:/])(?:claude|opus|sonnet|haiku|fable|mythos)(?:$|[-_.:/0-9])/.test(slug)) {
+        let minCacheTokens = 1024;
+        if (/(?:opus[-_.]?4(?:[-_.]?[56])?|haiku[-_.]?4[-_.]?5)(?:$|[-_.:])/.test(slug)) {
+          minCacheTokens = 4096;
+        } else if (/(?:(?:opus|sonnet|haiku|fable|mythos)[-_.]?5|claude[-_.]?5)(?:$|[-_.:])/.test(slug)) {
+          minCacheTokens = 512;
+        }
+        return {
+          family: "anthropic",
+          vendor: "anthropic",
+          labelZh: "Claude",
+          labelEn: "Claude",
+          mode: "countdown",
+          ttlMs: 5 * 60000,
+          minCacheTokens,
+          basis: "assumed",
+          claudeHint: true,
+        };
+      }
+      if (/(?:^|[-_.:/])gpt-(?:[6-9](?:$|[-_.0-9])|5\.(?:[6-9]|\d{2,})(?:$|[-_.:]))/.test(slug)) {
+        return {
+          family: "openai_recent",
+          vendor: "openai",
+          labelZh: "OpenAI",
+          labelEn: "OpenAI",
+          mode: "countdown",
+          ttlMs: 30 * 60000,
+          minCacheTokens: 1024,
+          basis: "documented",
+          claudeHint: false,
+        };
+      }
+      if (/(?:^|[-_.:/])(?:gpt-(?:[345](?:$|[-_.0-9])|oss)|o[134](?:$|[-_.:])|codex|chatgpt)/.test(slug)) {
+        return {
+          family: "openai_legacy",
+          vendor: "openai",
+          labelZh: "OpenAI",
+          labelEn: "OpenAI",
+          mode: "countdown",
+          ttlMs: 5 * 60000,
+          minCacheTokens: 1024,
+          basis: "assumed",
+          claudeHint: false,
+        };
+      }
+      if (/(?:^|[-_.:/])gemini(?:$|[-_.:/0-9])/.test(slug)) {
+        return {
+          family: "gemini",
+          vendor: "gemini",
+          labelZh: "Gemini",
+          labelEn: "Gemini",
+          mode: "best_effort",
+          ttlMs: null,
+          minCacheTokens: 1024,
+          basis: "best_effort",
+          claudeHint: false,
+        };
+      }
+      if (/(?:^|[-_.:/])deepseek(?:$|[-_.:/0-9])/.test(slug)) {
+        return {
+          family: "deepseek",
+          vendor: "deepseek",
+          labelZh: "DeepSeek",
+          labelEn: "DeepSeek",
+          mode: "best_effort",
+          ttlMs: null,
+          minCacheTokens: 512,
+          basis: "best_effort",
+          claudeHint: false,
+        };
+      }
+      if (/(?:^|[-_.:/])grok(?:$|[-_.:/0-9])/.test(slug)) {
+        return {
+          family: "grok",
+          vendor: "grok",
+          labelZh: "Grok",
+          labelEn: "Grok",
+          mode: "best_effort",
+          ttlMs: null,
+          minCacheTokens: 1024,
+          basis: "best_effort",
+          claudeHint: false,
+        };
+      }
+    }
+
+    // Driver fallback when model is absent, or when directly using a first-party non-gateway instance
+    const isDirectInstance = !slug || !inst || inst === drv;
+    if (isDirectInstance) {
+      if (drv === "claudeagent") {
+        return {
+          family: "anthropic",
+          vendor: "anthropic",
+          labelZh: "Claude",
+          labelEn: "Claude",
+          mode: "countdown",
+          ttlMs: 5 * 60000,
+          minCacheTokens: 1024,
+          basis: "assumed",
+          claudeHint: true,
+        };
+      }
+      if (drv === "codex") {
+        return {
+          family: "openai_legacy",
+          vendor: "openai",
+          labelZh: "OpenAI",
+          labelEn: "OpenAI",
+          mode: "countdown",
+          ttlMs: 5 * 60000,
+          minCacheTokens: 1024,
+          basis: "assumed",
+          claudeHint: false,
+        };
+      }
+      if (drv === "antigravity") {
+        return {
+          family: "gemini",
+          vendor: "gemini",
+          labelZh: "Gemini",
+          labelEn: "Gemini",
+          mode: "best_effort",
+          ttlMs: null,
+          minCacheTokens: 1024,
+          basis: "best_effort",
+          claudeHint: false,
+        };
+      }
+    }
+
+    return {
+      family: "unknown",
+      vendor: "unknown",
+      labelZh: "未知",
+      labelEn: "Unknown",
+      mode: "off",
+      ttlMs: null,
+      minCacheTokens: 1024,
+      basis: "unknown",
+      claudeHint: false,
+    };
+  }
+
+  function resolveCachePolicy(input) {
+    const opts = input && typeof input === "object" ? input : {};
+    const driver = typeof opts.driver === "string" && opts.driver.trim() ? opts.driver.trim() : null;
+    const providerInstanceId =
+      typeof opts.providerInstanceId === "string" && opts.providerInstanceId.trim()
+        ? opts.providerInstanceId.trim()
+        : null;
+    const model = typeof opts.model === "string" && opts.model.trim() ? opts.model.trim() : null;
+    const overrides =
+      opts.overrides && typeof opts.overrides === "object" && !Array.isArray(opts.overrides)
+        ? opts.overrides
+        : {};
+    const upstreamTtlMs =
+      typeof opts.upstreamTtlMs === "number" && Number.isFinite(opts.upstreamTtlMs) && opts.upstreamTtlMs > 0
+        ? Math.round(opts.upstreamTtlMs)
+        : null;
+
+    const base = classifyCacheFamily(driver, model, providerInstanceId);
+
+    let overrideKey = null;
+    let overrideValue = null;
+    if (providerInstanceId) {
+      if (hasOwn(overrides, providerInstanceId)) {
+        const v = sanitizeCacheTtlOverrideValue(safeGetOwn(overrides, providerInstanceId));
+        if (v !== null) {
+          overrideKey = providerInstanceId;
+          overrideValue = v;
+        }
+      }
+    } else if (driver && hasOwn(overrides, driver)) {
+      const v = sanitizeCacheTtlOverrideValue(safeGetOwn(overrides, driver));
+      if (v !== null) {
+        overrideKey = driver;
+        overrideValue = v;
+      }
+    }
+
+    if (overrideValue === "off") {
+      return {
+        ...base,
+        mode: "off",
+        ttlMs: null,
+        basis: "override",
+        overrideKey,
+        overrideValue: "off",
+      };
+    }
+
+    if (upstreamTtlMs !== null) {
+      return {
+        ...base,
+        mode: "countdown",
+        ttlMs: upstreamTtlMs,
+        basis: "reported",
+        overrideKey,
+        overrideValue,
+      };
+    }
+
+    if (opts.hasUpstreamExpiresAt === true) {
+      return {
+        ...base,
+        mode: "countdown",
+        ttlMs: base.ttlMs,
+        basis: "reported",
+        overrideKey,
+        overrideValue,
+      };
+    }
+
+    if (overrideValue === "best_effort") {
+      return {
+        ...base,
+        mode: "best_effort",
+        ttlMs: null,
+        basis: "override",
+        overrideKey,
+        overrideValue: "best_effort",
+      };
+    }
+
+    if (typeof overrideValue === "number") {
+      return {
+        ...base,
+        mode: "countdown",
+        ttlMs: overrideValue * 60000,
+        basis: "override",
+        overrideKey,
+        overrideValue,
+      };
+    }
+
+    return {
+      ...base,
+      overrideKey: null,
+      overrideValue: null,
+    };
+  }
+
+  function formatTtlWindowLabel(ttlMs, lang) {
+    const isEn = typeof lang === "string" && lang.toLowerCase().startsWith("en");
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+      return isEn ? "best-effort" : "尽力缓存";
+    }
+    const mins = Math.round(ttlMs / 60000);
+    if (mins >= 60 && mins % 60 === 0) {
+      const hrs = mins / 60;
+      return isEn ? `${hrs}h` : `${hrs} 小时`;
+    }
+    return isEn ? `${mins}m` : `${mins} 分钟`;
+  }
+
+  function getCacheTtlOptionsForFamily(family, lang, currentOverride) {
+    const isEn = typeof lang === "string" && lang.toLowerCase().startsWith("en");
+    const L = (zh, en) => (isEn ? en : zh);
+    const presetsByFamily = {
+      anthropic: [
+        { value: "auto", label: L("默认（5 分钟）", "Default (5m)") },
+        { value: "5", label: L("5 分钟（标准 / API）", "5 min (standard / API)") },
+        { value: "60", label: L("1 小时（订阅常用）", "1 hour (Pro/Max)") },
+        { value: "off", label: L("关闭提示", "Off") },
+      ],
+      openai_recent: [
+        { value: "auto", label: L("默认（30 分钟）", "Default (30m)") },
+        { value: "5", label: L("5 分钟", "5 min") },
+        { value: "30", label: L("30 分钟（标准）", "30 min (standard)") },
+        { value: "60", label: L("1 小时", "1 hour") },
+        { value: "720", label: L("12 小时", "12 hours") },
+        { value: "1440", label: L("24 小时（扩展缓存）", "24 hours (extended)") },
+        { value: "off", label: L("关闭提示", "Off") },
+      ],
+      openai_legacy: [
+        { value: "auto", label: L("默认（5 分钟）", "Default (5m)") },
+        { value: "5", label: L("5 分钟", "5 min") },
+        { value: "10", label: L("10 分钟", "10 min") },
+        { value: "30", label: L("30 分钟", "30 min") },
+        { value: "60", label: L("1 小时", "1 hour") },
+        { value: "1440", label: L("24 小时（扩展缓存）", "24 hours (extended)") },
+        { value: "off", label: L("关闭提示", "Off") },
+      ],
+      gemini: [
+        { value: "auto", label: L("默认（尽力缓存）", "Default (best-effort)") },
+        { value: "10", label: L("10 分钟（保守估算）", "10 min (conservative)") },
+        { value: "60", label: L("1 小时（显式缓存）", "1 hour (explicit cache)") },
+        { value: "off", label: L("关闭提示", "Off") },
+      ],
+      deepseek: [
+        { value: "auto", label: L("默认（尽力缓存）", "Default (best-effort)") },
+        { value: "60", label: L("1 小时（自定义）", "1 hour (custom)") },
+        { value: "off", label: L("关闭提示", "Off") },
+      ],
+      grok: [
+        { value: "auto", label: L("默认（尽力缓存）", "Default (best-effort)") },
+        { value: "15", label: L("15 分钟（自定义）", "15 min (custom)") },
+        { value: "60", label: L("1 小时（自定义）", "1 hour (custom)") },
+        { value: "off", label: L("关闭提示", "Off") },
+      ],
+      gateway: [
+        { value: "auto", label: L("默认（按模型匹配）", "Default (by model)") },
+        { value: "5", label: L("5 分钟", "5 min") },
+        { value: "10", label: L("10 分钟", "10 min") },
+        { value: "30", label: L("30 分钟", "30 min") },
+        { value: "60", label: L("1 小时", "1 hour") },
+        { value: "1440", label: L("24 小时", "24 hours") },
+        { value: "best_effort", label: L("尽力缓存（仅提示停留）", "Best-effort (dwell only)") },
+        { value: "off", label: L("关闭提示", "Off") },
+      ],
+      unknown: [
+        { value: "auto", label: L("默认（关闭）", "Default (off)") },
+        { value: "5", label: L("5 分钟", "5 min") },
+        { value: "10", label: L("10 分钟", "10 min") },
+        { value: "30", label: L("30 分钟", "30 min") },
+        { value: "60", label: L("1 小时", "1 hour") },
+        { value: "best_effort", label: L("尽力缓存（仅提示停留）", "Best-effort (dwell only)") },
+        { value: "off", label: L("关闭提示", "Off") },
+      ],
+    };
+
+    const items = (presetsByFamily[family] || presetsByFamily.unknown).map((it) => ({ ...it }));
+    const cleanCur = sanitizeCacheTtlOverrideValue(currentOverride);
+    if (cleanCur !== null) {
+      const strVal = String(cleanCur);
+      if (!items.some((it) => it.value === strVal)) {
+        const customLabel =
+          typeof cleanCur === "number"
+            ? L(`${formatTtlWindowLabel(cleanCur * 60000, lang)}（自定义）`, `${formatTtlWindowLabel(cleanCur * 60000, lang)} (custom)`)
+            : cleanCur === "best_effort"
+              ? L("尽力缓存（仅提示停留）", "Best-effort (dwell only)")
+              : L("关闭提示", "Off");
+        items.splice(Math.max(1, items.length - 1), 0, { value: strVal, label: customLabel });
+      }
+    }
+    return items;
+  }
+
+  function parseTimestampMs(raw) {
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return Math.round(raw);
+    if (typeof raw === "string" && raw.trim()) {
+      const parsed = Date.parse(raw.trim());
+      if (Number.isFinite(parsed) && parsed > 0) return Math.round(parsed);
+    }
+    return null;
+  }
+
+  /**
+   * Detect T3's `mC()` post-compaction synthetic context without false-positiving on providers
+   * like Cursor whose live `hC()` usage omits inputTokens/cachedInputTokens/outputTokens while
+   * still setting `compactsAutomatically: true`.
+   * Requires null breakdown fields PLUS positive compaction evidence:
+   *   - finite `totalProcessedTokens > 0` (`mC()` sets `beforeTokenCount`; live `hC()` sets null), OR
+   *   - `hasPriorRealUsage === true` (this thread previously emitted real token breakdowns).
+   */
+  function isPostCompactionContext(context, hasPriorRealUsage) {
+    if (
+      !context ||
+      typeof context !== "object" ||
+      !Number.isFinite(context.usedTokens) ||
+      context.usedTokens <= 0 ||
+      context.inputTokens !== null ||
+      context.cachedInputTokens !== null ||
+      context.outputTokens !== null ||
+      context.compactsAutomatically !== true
+    ) {
+      return false;
+    }
+    const hasCompactionBeforeTokens =
+      typeof context.totalProcessedTokens === "number" &&
+      Number.isFinite(context.totalProcessedTokens) &&
+      context.totalProcessedTokens > 0;
+    return Boolean(hasCompactionBeforeTokens || hasPriorRealUsage);
+  }
+
+  function deriveThreadCacheObservation(prev, input, nowWall, nowMono) {
+    const src = input && typeof input === "object" ? input : {};
+    const working = Boolean(src.working);
+    const awaiting = src.awaiting === "approval" || src.awaiting === "input" ? src.awaiting : null;
+    const isAwaiting = awaiting !== null;
+    const compacting = Boolean(src.compacting);
+    const model = typeof src.model === "string" && src.model.trim() ? src.model.trim() : null;
+    const providerInstanceId =
+      typeof src.providerInstanceId === "string" && src.providerInstanceId.trim()
+        ? src.providerInstanceId.trim()
+        : null;
+    const driver = typeof src.driver === "string" && src.driver.trim() ? src.driver.trim() : null;
+    const context = src.context && typeof src.context === "object" ? src.context : null;
+    const now = Number.isFinite(nowWall) ? Math.round(nowWall) : Date.now();
+    const mono = typeof nowMono === "number" && Number.isFinite(nowMono) ? nowMono : null;
+
+    const ctxUpdatedAtRaw =
+      context && context.updatedAt !== undefined && context.updatedAt !== null
+        ? context.updatedAt
+        : null;
+    const parsedCtxUpdatedAt = parseTimestampMs(ctxUpdatedAtRaw);
+    const hasInputTokens = Boolean(
+      context && typeof context.inputTokens === "number" && Number.isFinite(context.inputTokens),
+    );
+    const hasOutputTokens = Boolean(
+      context && typeof context.outputTokens === "number" && Number.isFinite(context.outputTokens),
+    );
+    const hasCachedTokens = Boolean(
+      context &&
+        typeof context.cachedInputTokens === "number" &&
+        Number.isFinite(context.cachedInputTokens),
+    );
+    const hasRealUsage = Boolean(context && (hasInputTokens || hasOutputTokens || hasCachedTokens));
+    const upstreamExpiresAtRaw =
+      context?.promptCacheExpiresAt ?? context?.promptCache?.expiresAt ?? null;
+    const upstreamTtlMs =
+      typeof context?.promptCacheTtlMs === "number" &&
+      Number.isFinite(context.promptCacheTtlMs) &&
+      context.promptCacheTtlMs > 0
+        ? Math.round(context.promptCacheTtlMs)
+        : typeof context?.promptCache?.ttlMs === "number" &&
+            Number.isFinite(context.promptCache.ttlMs) &&
+            context.promptCache.ttlMs > 0
+          ? Math.round(context.promptCache.ttlMs)
+          : null;
+    const upstreamReqStartRaw =
+      context?.requestedAt ??
+      context?.requestStartedAt ??
+      context?.promptCache?.requestedAt ??
+      context?.promptCache?.requestStartedAt ??
+      null;
+    const parsedUpstreamReqStart = parseTimestampMs(upstreamReqStartRaw);
+    const nextReqIdRaw =
+      context?.requestId ?? context?.runId ?? context?.messageId ?? context?.promptCache?.requestId ?? null;
+    const nextReqId =
+      nextReqIdRaw !== null && nextReqIdRaw !== undefined && String(nextReqIdRaw).trim()
+        ? String(nextReqIdRaw).trim()
+        : null;
+    const ctxRunModel =
+      typeof context?.model === "string" && context.model.trim() ? context.model.trim() : null;
+    const ctxRunProviderInstanceId =
+      typeof context?.providerInstanceId === "string" && context.providerInstanceId.trim()
+        ? context.providerInstanceId.trim()
+        : null;
+    const ctxRunDriver =
+      typeof context?.driver === "string" && context.driver.trim() ? context.driver.trim() : null;
+
+    const priorRealUsage = Boolean(prev && prev.hasSeenRealUsage);
+    const ctxIsPostCompaction = isPostCompactionContext(context, priorRealUsage);
+
+    const buildRequestSig = (reqStart, updatedRaw, inTok, outTok, reqId, expRaw, tEnd) => {
+      if (reqId !== null) {
+        const base = `id:${reqId}|${expRaw !== null ? String(expRaw) : ""}`;
+        return reqStart !== null ? `${base}|${reqStart}` : base;
+      }
+      if (expRaw !== null) {
+        return `exp:${String(expRaw)}|${reqStart !== null ? reqStart : ""}`;
+      }
+      if (reqStart !== null) {
+        return `req:${reqStart}`;
+      }
+      if (updatedRaw !== null) {
+        return `ctx:${String(updatedRaw)}|${inTok !== null ? inTok : ""}|${outTok !== null ? outTok : ""}`;
+      }
+      if (tEnd !== null) {
+        return `end:${tEnd}`;
+      }
+      return "none";
+    };
+
+    if (!prev || typeof prev !== "object") {
+      const initialRequestStartAt =
+        parsedUpstreamReqStart !== null
+          ? Math.min(now, parsedUpstreamReqStart)
+          : working && hasInputTokens && hasOutputTokens && context.outputTokens === 0 && parsedCtxUpdatedAt !== null
+            ? Math.min(now, parsedCtxUpdatedAt)
+            : null;
+      const initIn = hasInputTokens ? context.inputTokens : null;
+      const initOut = hasOutputTokens ? context.outputTokens : null;
+      const initCached = hasCachedTokens ? context.cachedInputTokens : null;
+      const initSigReqStart =
+        parsedUpstreamReqStart !== null ? parsedUpstreamReqStart : initialRequestStartAt;
+      const initSig = buildRequestSig(
+        initSigReqStart,
+        ctxUpdatedAtRaw,
+        initIn,
+        initOut,
+        nextReqId,
+        upstreamExpiresAtRaw,
+        null,
+      );
+      const initParsedExp = parseTimestampMs(upstreamExpiresAtRaw);
+      const initPinnedSpan = initParsedExp !== null ? Math.max(0, initParsedExp - now) : null;
+      return {
+        stale: false,
+        wasWorking: working,
+        wasAwaiting: isAwaiting,
+        wasCompacting: compacting,
+        turnStartAt: null,
+        turnEndAt: null,
+        lastRequestStartAt: initialRequestStartAt,
+        lastInputTokens: initIn,
+        lastOutputTokens: initOut,
+        lastCachedInputTokens: initCached,
+        lastRequestId: nextReqId,
+        lastUpstreamExpiresAt: upstreamExpiresAtRaw,
+        lastUpstreamTtlMs: upstreamTtlMs,
+        lastUpstreamReqStart: upstreamReqStartRaw,
+        pinnedUpstreamSpanMs: initPinnedSpan,
+        hasSeenRealUsage: hasRealUsage,
+        lastRunModel: ctxRunModel || model,
+        lastRunProviderInstanceId: ctxRunProviderInstanceId || providerInstanceId,
+        lastRunDriver: ctxRunDriver || driver,
+        attributionUncertain: false,
+        lastContextUpdatedAt: ctxUpdatedAtRaw,
+        clampedContextUpdatedAt: parsedCtxUpdatedAt !== null ? Math.min(now, parsedCtxUpdatedAt) : null,
+        postCompaction: Boolean(compacting || ctxIsPostCompaction),
+        contextSig: initSig,
+        anchorObservedWall: now,
+        anchorObservedMono: mono,
+        highWaterNow: now,
+        highWaterMono: mono,
+        stalePriorTurn: null,
+      };
+    }
+
+    const wasStale = prev.stale === true;
+    let stalePriorTurn =
+      prev.stalePriorTurn && typeof prev.stalePriorTurn === "object" ? prev.stalePriorTurn : null;
+    let turnStartAt = prev.turnStartAt ?? null;
+    let turnEndAt = prev.turnEndAt ?? null;
+    let lastRequestStartAt = prev.lastRequestStartAt ?? null;
+    let lastInputTokens = prev.lastInputTokens ?? null;
+    let lastOutputTokens = prev.lastOutputTokens ?? null;
+    let lastCachedInputTokens = prev.lastCachedInputTokens ?? null;
+    let lastRequestId = prev.lastRequestId ?? null;
+    let lastUpstreamExpiresAt = prev.lastUpstreamExpiresAt ?? null;
+    let lastUpstreamTtlMs =
+      typeof prev.lastUpstreamTtlMs === "number" &&
+      Number.isFinite(prev.lastUpstreamTtlMs) &&
+      prev.lastUpstreamTtlMs > 0
+        ? Math.round(prev.lastUpstreamTtlMs)
+        : null;
+    let lastUpstreamReqStart = prev.lastUpstreamReqStart ?? null;
+    let pinnedUpstreamSpanMs = Number.isFinite(prev.pinnedUpstreamSpanMs) ? prev.pinnedUpstreamSpanMs : null;
+    let hasSeenRealUsage = Boolean(prev.hasSeenRealUsage || hasRealUsage);
+    let lastRunModel = prev.lastRunModel ?? null;
+    let lastRunProviderInstanceId = prev.lastRunProviderInstanceId ?? null;
+    let lastRunDriver = prev.lastRunDriver ?? null;
+    let attributionUncertain = Boolean(prev.attributionUncertain);
+    let postCompaction = Boolean(prev.postCompaction);
+
+    const updatedAtChanged = ctxUpdatedAtRaw !== null && ctxUpdatedAtRaw !== (prev.lastContextUpdatedAt ?? null);
+    const reqIdChanged = nextReqId !== null && lastRequestId !== null && nextReqId !== lastRequestId;
+    const reqIdAdded = nextReqId !== null && lastRequestId === null;
+    const parsedUpstreamExp = parseTimestampMs(upstreamExpiresAtRaw);
+    const prevParsedUpstreamExp = parseTimestampMs(lastUpstreamExpiresAt);
+    const sameUpstreamExp = Boolean(
+      upstreamExpiresAtRaw !== null &&
+        lastUpstreamExpiresAt !== null &&
+        (parsedUpstreamExp !== null && prevParsedUpstreamExp !== null
+          ? parsedUpstreamExp === prevParsedUpstreamExp
+          : upstreamExpiresAtRaw === lastUpstreamExpiresAt),
+    );
+    const upstreamExpChanged = Boolean(
+      upstreamExpiresAtRaw !== null && lastUpstreamExpiresAt !== null && !sameUpstreamExp,
+    );
+    const upstreamExpAdded = Boolean(
+      upstreamExpiresAtRaw !== null && lastUpstreamExpiresAt === null,
+    );
+    const upstreamTtlChanged = Boolean(
+      upstreamTtlMs !== null && lastUpstreamTtlMs !== null && upstreamTtlMs !== lastUpstreamTtlMs,
+    );
+    const upstreamTtlAdded = Boolean(upstreamTtlMs !== null && lastUpstreamTtlMs === null);
+    const prevParsedUpstreamReqStart = parseTimestampMs(lastUpstreamReqStart);
+    const sameReqId = Boolean(
+      nextReqId !== null && lastRequestId !== null && nextReqId === lastRequestId,
+    );
+    const hasOtherIdentityMatch = Boolean(sameReqId || sameUpstreamExp);
+    const sameUpstreamReqStart = Boolean(
+      parsedUpstreamReqStart !== null &&
+        (prevParsedUpstreamReqStart !== null
+          ? parsedUpstreamReqStart === prevParsedUpstreamReqStart
+          : lastRequestStartAt !== null && parsedUpstreamReqStart === lastRequestStartAt),
+    );
+    const distinctUpstreamReqStart = Boolean(
+      parsedUpstreamReqStart !== null &&
+        (prevParsedUpstreamReqStart !== null
+          ? parsedUpstreamReqStart !== prevParsedUpstreamReqStart
+          : lastRequestStartAt !== null &&
+            parsedUpstreamReqStart !== lastRequestStartAt &&
+            !hasOtherIdentityMatch),
+    );
+    const hasPrevRequest = Boolean(prev.contextSig && prev.contextSig !== "none");
+    const isExpiryCorrectionOnSameRequest = Boolean(
+      upstreamExpChanged &&
+        !distinctUpstreamReqStart &&
+        !reqIdChanged &&
+        (sameUpstreamReqStart || sameReqId),
+    );
+    const upstreamReqStartAdded = Boolean(
+      parsedUpstreamReqStart !== null && prevParsedUpstreamReqStart === null,
+    );
+    const upstreamReqStartChanged = distinctUpstreamReqStart;
+    const inputChanged = hasInputTokens && lastInputTokens !== null && context.inputTokens !== lastInputTokens;
+    const outputChanged = hasOutputTokens && lastOutputTokens !== null && context.outputTokens !== lastOutputTokens;
+    const outputDropped = hasOutputTokens && lastOutputTokens !== null && context.outputTokens < lastOutputTokens;
+    const cachedChanged =
+      hasCachedTokens && lastCachedInputTokens !== null && context.cachedInputTokens !== lastCachedInputTokens;
+    const runIdentityChanged = Boolean(
+      (ctxRunModel !== null && ctxRunModel !== lastRunModel) ||
+        (ctxRunProviderInstanceId !== null && ctxRunProviderInstanceId !== lastRunProviderInstanceId) ||
+        (ctxRunDriver !== null && ctxRunDriver !== lastRunDriver),
+    );
+
+    const usageOrTimingChanged = Boolean(
+      updatedAtChanged ||
+        reqIdChanged ||
+        upstreamExpChanged ||
+        upstreamReqStartChanged ||
+        inputChanged ||
+        outputChanged ||
+        cachedChanged,
+    );
+    const ctxChanged = Boolean(
+      usageOrTimingChanged ||
+        runIdentityChanged ||
+        reqIdAdded ||
+        upstreamExpAdded ||
+        upstreamTtlChanged ||
+        upstreamTtlAdded ||
+        upstreamReqStartAdded,
+    );
+    let sameRequestContinuation = false;
+
+    const capturePriorTurnSnapshot = () => {
+      if (
+        prev.lastRequestId === null &&
+        prev.lastUpstreamReqStart === null &&
+        prev.lastUpstreamExpiresAt === null &&
+        prev.lastUpstreamTtlMs === null &&
+        prev.lastContextUpdatedAt === null &&
+        prev.lastInputTokens === null &&
+        prev.lastOutputTokens === null
+      ) {
+        return stalePriorTurn;
+      }
+      return {
+        requestId: prev.lastRequestId ?? null,
+        upstreamReqStart: prev.lastUpstreamReqStart ?? null,
+        upstreamExpiresAt: prev.lastUpstreamExpiresAt ?? null,
+        upstreamTtlMs: prev.lastUpstreamTtlMs ?? null,
+        updatedAt: prev.lastContextUpdatedAt ?? null,
+        inputTokens: prev.lastInputTokens ?? null,
+        outputTokens: prev.lastOutputTokens ?? null,
+      };
+    };
+
+    const hasRequestPayload = Boolean(
+      context &&
+        (hasRealUsage ||
+          nextReqId !== null ||
+          parsedUpstreamReqStart !== null ||
+          upstreamExpiresAtRaw !== null ||
+          upstreamTtlMs !== null ||
+          ctxUpdatedAtRaw !== null),
+    );
+
+    const matchesStalePriorTurn = (snap) => {
+      if (!snap || !working || isAwaiting || !context) return false;
+      if (hasOutputTokens && context.outputTokens === 0 && snap.outputTokens !== 0) {
+        return false;
+      }
+      const reqIdMatches = Boolean(
+        nextReqId !== null && snap.requestId !== null && nextReqId === snap.requestId,
+      );
+      const reqIdConflicts = Boolean(
+        nextReqId !== null && snap.requestId !== null && nextReqId !== snap.requestId,
+      );
+      const snapReqStart = parseTimestampMs(snap.upstreamReqStart);
+      const reqStartMatches = Boolean(
+        parsedUpstreamReqStart !== null &&
+          snapReqStart !== null &&
+          parsedUpstreamReqStart === snapReqStart,
+      );
+      const reqStartConflicts = Boolean(
+        parsedUpstreamReqStart !== null &&
+          snapReqStart !== null &&
+          parsedUpstreamReqStart !== snapReqStart,
+      );
+      const snapExp = parseTimestampMs(snap.upstreamExpiresAt);
+      const expMatches = Boolean(
+        upstreamExpiresAtRaw !== null &&
+          snap.upstreamExpiresAt !== null &&
+          (parsedUpstreamExp !== null && snapExp !== null
+            ? parsedUpstreamExp === snapExp
+            : upstreamExpiresAtRaw === snap.upstreamExpiresAt),
+      );
+      const expConflicts = Boolean(
+        upstreamExpiresAtRaw !== null && snap.upstreamExpiresAt !== null && !expMatches,
+      );
+      if (reqIdConflicts || reqStartConflicts) {
+        return false;
+      }
+      // Positive authoritative identity match to the discarded prior turn (even if output/input
+      // tokens or usedTokens receive a late correction while the new turn is starting).
+      if (reqStartMatches || (reqIdMatches && !expConflicts) || (expMatches && !reqIdConflicts)) {
+        return true;
+      }
+      // If the working snapshot introduces any new authoritative identity/cache metadata that the
+      // discarded prior turn did not have, it belongs to the new turn (never discard it on equal tokens).
+      if (
+        (nextReqId !== null && snap.requestId === null) ||
+        (parsedUpstreamReqStart !== null && snapReqStart === null) ||
+        (upstreamExpiresAtRaw !== null && snap.upstreamExpiresAt === null) ||
+        (upstreamTtlMs !== null && snap.upstreamTtlMs === null)
+      ) {
+        return false;
+      }
+      // Without authoritative IDs on either side, only treat the snapshot as still the prior turn
+      // when its completion timestamp matches exactly and token counts have not changed.
+      if (ctxUpdatedAtRaw === null || snap.updatedAt === null || ctxUpdatedAtRaw !== snap.updatedAt) {
+        return false;
+      }
+      if (hasInputTokens && snap.inputTokens !== null && context.inputTokens !== snap.inputTokens) {
+        return false;
+      }
+      if (hasOutputTokens && snap.outputTokens !== null && context.outputTokens !== snap.outputTokens) {
+        return false;
+      }
+      return true;
+    };
+
+    let clampedContextUpdatedAt = prev.clampedContextUpdatedAt ?? null;
+    if (updatedAtChanged) {
+      clampedContextUpdatedAt = parsedCtxUpdatedAt !== null ? Math.min(now, parsedCtxUpdatedAt) : null;
+    } else if (clampedContextUpdatedAt === null && parsedCtxUpdatedAt !== null) {
+      clampedContextUpdatedAt = Math.min(now, parsedCtxUpdatedAt);
+    }
+
+    if (compacting) {
+      postCompaction = true;
+      stalePriorTurn = null;
+      turnStartAt = null;
+      lastRequestStartAt = null;
+      lastInputTokens = null;
+      lastOutputTokens = null;
+      lastCachedInputTokens = null;
+      lastRequestId = nextReqId;
+      lastUpstreamExpiresAt = upstreamExpiresAtRaw;
+      lastUpstreamTtlMs = null;
+      lastUpstreamReqStart = upstreamReqStartRaw;
+      pinnedUpstreamSpanMs = null;
+    } else if (wasStale) {
+      // Returning to an unwatched thread: working/awaiting transitions occurred off-screen,
+      // so never fabricate turnStartAt or turnEndAt from `now`.
+      // Across an observation gap, retain an exact anchor ONLY when usage/timing did not change
+      // or positive request identity from the host proves continuity (matching requestId,
+      // matching upstream requestedAt, or matching upstream promptCacheExpiresAt). Equal token
+      // counts alone cannot distinguish two separate requests on hosts that omit request IDs.
+      const hasPositiveRequestMatch = Boolean(
+        !distinctUpstreamReqStart &&
+          !reqIdChanged &&
+          (!upstreamExpChanged || isExpiryCorrectionOnSameRequest) &&
+          (sameReqId || sameUpstreamReqStart || sameUpstreamExp),
+      );
+      const sameTrackedRequest = Boolean(
+        !ctxIsPostCompaction &&
+          !distinctUpstreamReqStart &&
+          !reqIdChanged &&
+          (!upstreamExpChanged || isExpiryCorrectionOnSameRequest) &&
+          (hasPositiveRequestMatch ||
+            (!usageOrTimingChanged && !outputDropped && !inputChanged && !cachedChanged)) &&
+          (hasPositiveRequestMatch ||
+            lastRequestStartAt === null ||
+            parsedCtxUpdatedAt === null ||
+            parsedCtxUpdatedAt >= lastRequestStartAt),
+      );
+      const staleFreshTurn = Boolean(
+        (!prev.wasWorking && working) || (working && !isAwaiting && prev.wasAwaiting),
+      );
+      sameRequestContinuation = Boolean(
+        sameTrackedRequest && !staleFreshTurn,
+      );
+      if (staleFreshTurn) {
+        stalePriorTurn = capturePriorTurnSnapshot();
+        turnStartAt = null;
+        turnEndAt = null;
+        lastRequestStartAt = null;
+        lastInputTokens = null;
+        lastOutputTokens = null;
+        lastCachedInputTokens = null;
+        lastRequestId = null;
+        lastUpstreamExpiresAt = null;
+        lastUpstreamTtlMs = null;
+        lastUpstreamReqStart = null;
+        pinnedUpstreamSpanMs = null;
+        postCompaction = false;
+        attributionUncertain = false;
+      } else if (prev.wasWorking !== working) {
+        if (!working) {
+          stalePriorTurn = null;
+        }
+        turnStartAt = null;
+        if (prev.wasWorking && !working) {
+          turnEndAt = null;
+        }
+        if (!sameTrackedRequest) {
+          lastRequestStartAt = null;
+        }
+      } else if (working && turnStartAt !== null && Math.abs(now - turnStartAt) > 5000) {
+        turnStartAt = null;
+        if (!sameTrackedRequest) {
+          lastRequestStartAt = null;
+        }
+      }
+      // If unobserved usage/timing arrived off-screen without positive continuity (even when both
+      // snapshots are idle!), never carry over an earlier turn's turnStartAt / turnEndAt.
+      if (usageOrTimingChanged && !sameTrackedRequest) {
+        turnStartAt = null;
+        turnEndAt = null;
+        lastRequestStartAt = null;
+      }
+
+      let attributionInvalidated = false;
+      const hasExplicitRunIdentity = Boolean(ctxRunModel || ctxRunProviderInstanceId || ctxRunDriver);
+      if (usageOrTimingChanged && hasRealUsage && !sameTrackedRequest && !ctxIsPostCompaction) {
+        if (hasExplicitRunIdentity) {
+          // Adopt supplied run-identity fields and clear any unsupplied fields so partial
+          // off-screen metadata (e.g. model only) never mixes with an earlier request's harness.
+          lastRunModel = ctxRunModel || null;
+          lastRunProviderInstanceId = ctxRunProviderInstanceId || null;
+          lastRunDriver = ctxRunDriver || null;
+          attributionInvalidated = !lastRunModel || !lastRunProviderInstanceId || !lastRunDriver;
+          attributionUncertain = attributionInvalidated;
+        } else if (!prev.wasWorking) {
+          // Thread was idle when we left and has fresh usage from a new run -> refresh lastRun*.
+          if (model) lastRunModel = model;
+          if (providerInstanceId) lastRunProviderInstanceId = providerInstanceId;
+          if (driver) lastRunDriver = driver;
+          attributionUncertain = false;
+        } else {
+          // Left while a run was active and returned after a DISTINCT request produced fresh usage
+          // off-screen without authoritative run identity: invalidate old attribution so we neither
+          // falsely blame the earlier harness nor emit a bogus switch warning.
+          lastRunModel = null;
+          lastRunProviderInstanceId = null;
+          lastRunDriver = null;
+          attributionInvalidated = true;
+          attributionUncertain = true;
+        }
+      } else if (runIdentityChanged && !ctxIsPostCompaction) {
+        // Late authoritative run-identity metadata for the same unchanged request.
+        if (ctxRunModel) lastRunModel = ctxRunModel;
+        if (ctxRunProviderInstanceId) lastRunProviderInstanceId = ctxRunProviderInstanceId;
+        if (ctxRunDriver) lastRunDriver = ctxRunDriver;
+        if (lastRunModel && lastRunProviderInstanceId && lastRunDriver) {
+          attributionUncertain = false;
+        }
+      } else if (!prev.wasWorking && working) {
+        if (model) lastRunModel = model;
+        if (providerInstanceId) lastRunProviderInstanceId = providerInstanceId;
+        if (driver) lastRunDriver = driver;
+        attributionUncertain = false;
+      }
+
+      const staleStillOldTurn = matchesStalePriorTurn(stalePriorTurn);
+      if (!working || isAwaiting || (!staleStillOldTurn && hasRequestPayload)) {
+        stalePriorTurn = null;
+      }
+
+      if (ctxChanged && !staleStillOldTurn) {
+        if (ctxIsPostCompaction) {
+          postCompaction = true;
+          lastRequestStartAt = null;
+          lastInputTokens = null;
+          lastOutputTokens = null;
+          lastCachedInputTokens = null;
+          lastRequestId = nextReqId;
+          lastUpstreamExpiresAt = upstreamExpiresAtRaw;
+          lastUpstreamTtlMs = null;
+          lastUpstreamReqStart = upstreamReqStartRaw;
+          pinnedUpstreamSpanMs = null;
+        } else {
+          postCompaction = false;
+          if (hasRealUsage && !attributionInvalidated && !attributionUncertain) {
+            if (!lastRunModel && model) lastRunModel = model;
+            if (!lastRunProviderInstanceId && providerInstanceId) {
+              lastRunProviderInstanceId = providerInstanceId;
+            }
+            if (!lastRunDriver && driver) lastRunDriver = driver;
+          }
+          if (parsedUpstreamReqStart !== null) {
+            if (!sameUpstreamReqStart || lastRequestStartAt === null) {
+              const clampCeiling =
+                hasPrevRequest &&
+                sameTrackedRequest &&
+                !staleFreshTurn &&
+                Number.isFinite(prev.anchorObservedWall)
+                  ? Math.min(now, prev.anchorObservedWall)
+                  : now;
+              lastRequestStartAt = Math.min(clampCeiling, parsedUpstreamReqStart);
+            }
+            lastUpstreamReqStart = upstreamReqStartRaw;
+          } else if (usageOrTimingChanged && !sameTrackedRequest) {
+            lastRequestStartAt = null;
+            lastUpstreamReqStart = null;
+          }
+          if (upstreamExpiresAtRaw !== null) {
+            if (upstreamExpChanged || pinnedUpstreamSpanMs === null) {
+              const pExp = parseTimestampMs(upstreamExpiresAtRaw);
+              pinnedUpstreamSpanMs = pExp !== null ? Math.max(0, pExp - now) : null;
+            }
+            lastUpstreamExpiresAt = upstreamExpiresAtRaw;
+          } else if (usageOrTimingChanged && !sameTrackedRequest) {
+            lastUpstreamExpiresAt = null;
+            pinnedUpstreamSpanMs = null;
+          }
+          if (upstreamTtlMs !== null) {
+            lastUpstreamTtlMs = upstreamTtlMs;
+          } else if (usageOrTimingChanged && !sameTrackedRequest) {
+            lastUpstreamTtlMs = null;
+          }
+          if (hasInputTokens) lastInputTokens = context.inputTokens;
+          if (hasOutputTokens) lastOutputTokens = context.outputTokens;
+          if (hasCachedTokens) lastCachedInputTokens = context.cachedInputTokens;
+          if (nextReqId !== null) {
+            lastRequestId = nextReqId;
+          } else if (usageOrTimingChanged && !sameTrackedRequest) {
+            lastRequestId = null;
+          }
+        }
+      }
+      if (!attributionInvalidated && !attributionUncertain) {
+        if (!lastRunModel && !working && model) lastRunModel = model;
+        if (!lastRunProviderInstanceId && !working && providerInstanceId) {
+          lastRunProviderInstanceId = providerInstanceId;
+        }
+        if (!lastRunDriver && !working && driver) lastRunDriver = driver;
+      }
+    } else {
+      if (!prev.wasWorking && working) {
+        stalePriorTurn = capturePriorTurnSnapshot();
+        turnStartAt = now;
+        lastRequestStartAt = null;
+        lastInputTokens = null;
+        lastOutputTokens = null;
+        lastCachedInputTokens = null;
+        lastRequestId = null;
+        lastUpstreamExpiresAt = null;
+        lastUpstreamTtlMs = null;
+        lastUpstreamReqStart = null;
+        pinnedUpstreamSpanMs = null;
+        postCompaction = false;
+        attributionUncertain = false;
+        if (model) lastRunModel = model;
+        if (providerInstanceId) lastRunProviderInstanceId = providerInstanceId;
+        if (driver) lastRunDriver = driver;
+      } else if (prev.wasWorking && !working) {
+        stalePriorTurn = null;
+        if (!prev.wasCompacting) {
+          turnEndAt = now;
+          if (!attributionUncertain) {
+            if (!lastRunModel && model) lastRunModel = model;
+            if (!lastRunProviderInstanceId && providerInstanceId) {
+              lastRunProviderInstanceId = providerInstanceId;
+            }
+            if (!lastRunDriver && driver) lastRunDriver = driver;
+          }
+        }
+      }
+
+      if (working && isAwaiting && !prev.wasAwaiting) {
+        stalePriorTurn = null;
+        if (!prev.wasCompacting) {
+          turnEndAt = now;
+          if (!attributionUncertain) {
+            if (!lastRunModel && model) lastRunModel = model;
+            if (!lastRunProviderInstanceId && providerInstanceId) {
+              lastRunProviderInstanceId = providerInstanceId;
+            }
+            if (!lastRunDriver && driver) lastRunDriver = driver;
+          }
+        }
+      } else if (working && !isAwaiting && prev.wasAwaiting) {
+        stalePriorTurn = capturePriorTurnSnapshot();
+        turnStartAt = now;
+        lastRequestStartAt = null;
+        lastInputTokens = null;
+        lastOutputTokens = null;
+        lastCachedInputTokens = null;
+        lastRequestId = null;
+        lastUpstreamExpiresAt = null;
+        lastUpstreamTtlMs = null;
+        lastUpstreamReqStart = null;
+        pinnedUpstreamSpanMs = null;
+        postCompaction = false;
+        // Resuming an awaiting turn continues on the turn's existing harness/model; only fill if missing.
+        if (!attributionUncertain) {
+          if (!lastRunModel && model) lastRunModel = model;
+          if (!lastRunProviderInstanceId && providerInstanceId) {
+            lastRunProviderInstanceId = providerInstanceId;
+          }
+          if (!lastRunDriver && driver) lastRunDriver = driver;
+        }
+      }
+
+      let liveDistinctRequest = false;
+      let livePositiveMatch = false;
+      const startedFreshTurn = Boolean(
+        (!prev.wasWorking && working) || (working && !isAwaiting && prev.wasAwaiting),
+      );
+      const liveStillOldTurn = matchesStalePriorTurn(stalePriorTurn);
+      if (!working || isAwaiting || (!liveStillOldTurn && hasRequestPayload)) {
+        stalePriorTurn = null;
+      }
+      if (ctxChanged && !liveStillOldTurn) {
+        if (ctxIsPostCompaction) {
+          postCompaction = true;
+          lastRequestStartAt = null;
+          lastInputTokens = null;
+          lastOutputTokens = null;
+          lastCachedInputTokens = null;
+          lastRequestId = nextReqId;
+          lastUpstreamExpiresAt = upstreamExpiresAtRaw;
+          lastUpstreamTtlMs = null;
+          lastUpstreamReqStart = upstreamReqStartRaw;
+          pinnedUpstreamSpanMs = null;
+        } else {
+          postCompaction = false;
+          const hasPositiveLiveMatch = Boolean(
+            !distinctUpstreamReqStart &&
+              !reqIdChanged &&
+              (!upstreamExpChanged || isExpiryCorrectionOnSameRequest) &&
+              (sameReqId || sameUpstreamReqStart || sameUpstreamExp),
+          );
+          livePositiveMatch = hasPositiveLiveMatch;
+          // Track exact message_start request timestamp even when a second model request inside
+          // the same turn has equal inputTokens (detected via outputTokens reset to 0, cached
+          // token changes, or requestId changes). Never treat outputTokens > 0 completion updates
+          // or unchanged-usage metadata updates as message_start.
+          const freshMessageStart = Boolean(
+            usageOrTimingChanged &&
+              hasOutputTokens &&
+              context.outputTokens === 0 &&
+              parsedCtxUpdatedAt !== null &&
+              !(hasPositiveLiveMatch && lastRequestStartAt !== null) &&
+              (lastRequestStartAt === null ||
+                lastOutputTokens === null ||
+                lastOutputTokens > 0 ||
+                inputChanged ||
+                cachedChanged ||
+                reqIdChanged ||
+                (upstreamExpChanged && !isExpiryCorrectionOnSameRequest) ||
+                distinctUpstreamReqStart ||
+                (updatedAtChanged && parsedCtxUpdatedAt > lastRequestStartAt)),
+          );
+          const hadPriorUsage = Boolean(
+            prev.lastContextUpdatedAt !== null ||
+              prev.lastInputTokens !== null ||
+              prev.lastOutputTokens !== null ||
+              prev.lastRequestStartAt !== null ||
+              prev.lastRequestId !== null ||
+              prev.lastUpstreamExpiresAt !== null ||
+              prev.lastUpstreamTtlMs !== null,
+          );
+          const idleUnmatchedNewMeta = Boolean(
+            !prev.wasWorking &&
+              !working &&
+              hadPriorUsage &&
+              updatedAtChanged &&
+              !hasPositiveLiveMatch &&
+              (reqIdAdded || upstreamExpAdded || upstreamTtlAdded),
+          );
+          const isDistinctRequest = Boolean(
+            distinctUpstreamReqStart ||
+              idleUnmatchedNewMeta ||
+              (!hasPositiveLiveMatch &&
+                (inputChanged ||
+                  outputDropped ||
+                  cachedChanged ||
+                  reqIdChanged ||
+                  (upstreamExpChanged && !isExpiryCorrectionOnSameRequest) ||
+                  freshMessageStart)),
+          );
+          liveDistinctRequest = isDistinctRequest;
+          if (isDistinctRequest && !prev.wasWorking && !working) {
+            turnStartAt = null;
+            turnEndAt = null;
+          }
+          if (parsedUpstreamReqStart !== null) {
+            if (!sameUpstreamReqStart || lastRequestStartAt === null) {
+              const clampCeiling =
+                hasPrevRequest &&
+                !isDistinctRequest &&
+                !startedFreshTurn &&
+                Number.isFinite(prev.anchorObservedWall)
+                  ? Math.min(now, prev.anchorObservedWall)
+                  : now;
+              lastRequestStartAt = Math.min(clampCeiling, parsedUpstreamReqStart);
+            }
+            lastUpstreamReqStart = upstreamReqStartRaw;
+          } else if (freshMessageStart) {
+            lastRequestStartAt = Math.min(now, parsedCtxUpdatedAt);
+            lastUpstreamReqStart = null;
+          } else if (isDistinctRequest) {
+            lastRequestStartAt = null;
+            lastUpstreamReqStart = null;
+          }
+          if (upstreamExpiresAtRaw !== null) {
+            if (upstreamExpChanged || pinnedUpstreamSpanMs === null) {
+              const pExp = parseTimestampMs(upstreamExpiresAtRaw);
+              pinnedUpstreamSpanMs = pExp !== null ? Math.max(0, pExp - now) : null;
+            }
+            lastUpstreamExpiresAt = upstreamExpiresAtRaw;
+          } else if (isDistinctRequest) {
+            lastUpstreamExpiresAt = null;
+            pinnedUpstreamSpanMs = null;
+          }
+          if (upstreamTtlMs !== null) {
+            lastUpstreamTtlMs = upstreamTtlMs;
+          } else if (isDistinctRequest) {
+            lastUpstreamTtlMs = null;
+          }
+          if (hasInputTokens) lastInputTokens = context.inputTokens;
+          if (hasOutputTokens) lastOutputTokens = context.outputTokens;
+          if (hasCachedTokens) lastCachedInputTokens = context.cachedInputTokens;
+          if (nextReqId !== null) {
+            lastRequestId = nextReqId;
+          } else if (isDistinctRequest) {
+            lastRequestId = null;
+          }
+
+          if (ctxRunModel || ctxRunProviderInstanceId || ctxRunDriver) {
+            if (isDistinctRequest) {
+              lastRunModel = ctxRunModel || null;
+              lastRunProviderInstanceId = ctxRunProviderInstanceId || null;
+              lastRunDriver = ctxRunDriver || null;
+              attributionUncertain = !lastRunModel || !lastRunProviderInstanceId || !lastRunDriver;
+            } else {
+              if (ctxRunModel) lastRunModel = ctxRunModel;
+              if (ctxRunProviderInstanceId) lastRunProviderInstanceId = ctxRunProviderInstanceId;
+              if (ctxRunDriver) lastRunDriver = ctxRunDriver;
+              if (lastRunModel && lastRunProviderInstanceId && lastRunDriver) {
+                attributionUncertain = false;
+              }
+            }
+          } else if (hasRealUsage && !attributionUncertain) {
+            // Never overwrite existing lastRun* on mid-run usage updates, because the user can
+            // change the composer picker mid-stream while the previous harness is still running.
+            if (!lastRunModel && model) lastRunModel = model;
+            if (!lastRunProviderInstanceId && providerInstanceId) {
+              lastRunProviderInstanceId = providerInstanceId;
+            }
+            if (!lastRunDriver && driver) lastRunDriver = driver;
+          }
+        }
+      }
+      sameRequestContinuation = Boolean(
+        !ctxIsPostCompaction &&
+          !startedFreshTurn &&
+          !liveDistinctRequest &&
+          (!updatedAtChanged || livePositiveMatch || lastRequestStartAt !== null),
+      );
+
+      if (!attributionUncertain) {
+        if (!lastRunModel && !working && model) lastRunModel = model;
+        if (!lastRunProviderInstanceId && !working && providerInstanceId) {
+          lastRunProviderInstanceId = providerInstanceId;
+        }
+        if (!lastRunDriver && !working && driver) lastRunDriver = driver;
+      }
+    }
+
+    const nextParsedUpstreamReqStart = parseTimestampMs(lastUpstreamReqStart);
+    const nextSigReqStart =
+      nextParsedUpstreamReqStart !== null ? nextParsedUpstreamReqStart : lastRequestStartAt;
+    const nextSig =
+      sameRequestContinuation && prev.contextSig && prev.contextSig !== "none"
+        ? prev.contextSig
+        : buildRequestSig(
+            nextSigReqStart,
+            ctxUpdatedAtRaw,
+            lastInputTokens,
+            lastOutputTokens,
+            lastRequestId,
+            lastUpstreamExpiresAt,
+            turnEndAt,
+          );
+    const sameSig = prev.contextSig === nextSig && nextSig !== "none";
+    const anchorObservedWall =
+      sameSig && Number.isFinite(prev.anchorObservedWall) ? prev.anchorObservedWall : now;
+    const anchorObservedMono =
+      sameSig && prev.anchorObservedMono !== null && Number.isFinite(prev.anchorObservedMono)
+        ? prev.anchorObservedMono
+        : mono;
+    const monoFloorNow =
+      sameSig && mono !== null && anchorObservedMono !== null
+        ? anchorObservedWall + Math.max(0, Math.round(mono - anchorObservedMono))
+        : now;
+    const prevHwWall = sameSig && Number.isFinite(prev.highWaterNow) ? prev.highWaterNow : now;
+    const prevHwMono =
+      sameSig && prev.highWaterMono !== null && Number.isFinite(prev.highWaterMono)
+        ? prev.highWaterMono
+        : anchorObservedMono;
+    const projectedPrevHw =
+      sameSig && mono !== null && prevHwMono !== null
+        ? prevHwWall + Math.max(0, Math.round(mono - prevHwMono))
+        : prevHwWall;
+    const highWaterNow = sameSig ? Math.max(projectedPrevHw, now, monoFloorNow) : now;
+    const highWaterMono = sameSig ? (mono !== null ? mono : prevHwMono) : mono;
+
+    return {
+      stale: false,
+      wasWorking: working,
+      wasAwaiting: isAwaiting,
+      wasCompacting: compacting,
+      turnStartAt,
+      turnEndAt,
+      lastRequestStartAt,
+      lastInputTokens,
+      lastOutputTokens,
+      lastCachedInputTokens,
+      lastRequestId,
+      lastUpstreamExpiresAt,
+      lastUpstreamTtlMs,
+      lastUpstreamReqStart,
+      pinnedUpstreamSpanMs,
+      hasSeenRealUsage,
+      lastRunModel,
+      lastRunProviderInstanceId,
+      lastRunDriver,
+      attributionUncertain,
+      lastContextUpdatedAt: ctxUpdatedAtRaw !== null ? ctxUpdatedAtRaw : (prev.lastContextUpdatedAt ?? null),
+      clampedContextUpdatedAt,
+      postCompaction,
+      contextSig: nextSig,
+      anchorObservedWall,
+      anchorObservedMono,
+      highWaterNow,
+      highWaterMono,
+      stalePriorTurn,
+    };
+  }
+
+  function formatClockTime(wallMs, includeSeconds) {
+    const d = new Date(wallMs);
+    if (!Number.isFinite(d.getTime())) return "";
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    if (!includeSeconds) return `${hh}:${mm}`;
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `${hh}:${mm}:${ss}`;
+  }
+
+  function formatTokenCount(tokens) {
+    if (!Number.isFinite(tokens) || tokens <= 0) return "";
+    if (tokens >= 1000000) {
+      const m = tokens / 1000000;
+      return m >= 10 ? `${Math.round(m)}M` : `${(Math.round(m * 10) / 10).toFixed(1).replace(/\.0$/, "")}M`;
+    }
+    if (tokens >= 1000) {
+      const k = tokens / 1000;
+      return k >= 10 ? `${Math.round(k)}k` : `${(Math.round(k * 10) / 10).toFixed(1).replace(/\.0$/, "")}k`;
+    }
+    return String(Math.round(tokens));
+  }
+
+  function formatExactDwell(ms, lang) {
+    const isEn = typeof lang === "string" && lang.toLowerCase().startsWith("en");
+    const safeSec = Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0;
+    const h = Math.floor(safeSec / 3600);
+    const m = Math.floor((safeSec % 3600) / 60);
+    const s = safeSec % 60;
+    if (h > 0) {
+      return isEn ? `${h}h ${m}m` : `${h}小时${m}分`;
+    }
+    if (m > 0) {
+      if (s === 0) return isEn ? `${m}m 0s` : `${m}分0秒`;
+      return isEn ? `${m}m ${s}s` : `${m}分${s}秒`;
+    }
+    return isEn ? `${s}s` : `${s}秒`;
+  }
+
+  function formatAwaitingPrefix(awaiting, lang) {
+    const isEn = typeof lang === "string" && lang.toLowerCase().startsWith("en");
+    if (awaiting === "approval") return isEn ? "Approval" : "待批准";
+    if (awaiting === "input") return isEn ? "Input" : "待回复";
+    return "";
+  }
+
+  function formatCountdownSlotLabel(bucketMin, awaiting, lang, floorMin, uncertain) {
+    const isEn = typeof lang === "string" && lang.toLowerCase().startsWith("en");
+    const prefix = formatAwaitingPrefix(awaiting, lang);
+    if (bucketMin <= 0) {
+      if (prefix) return isEn ? `${prefix} · expired` : `${prefix} · 缓存已过期`;
+      return isEn ? "cache expired" : "缓存已过期";
+    }
+    if (uncertain) {
+      if (prefix) return isEn ? `${prefix} · ≤${bucketMin}m?` : `${prefix} · ≤${bucketMin} 分?`;
+      return isEn ? `cache ≤${bucketMin}m?` : `缓存 ≤${bucketMin} 分?`;
+    }
+    if (bucketMin === 1) {
+      if (prefix) return isEn ? `${prefix} · <1m left` : `${prefix} · 剩 <1 分`;
+      return isEn ? "cache <1m left" : "缓存剩 <1 分";
+    }
+    // Coarse buckets wider than 1 minute use conservative floor+ wording so we never overstate time left.
+    if (Number.isFinite(floorMin) && floorMin > 0 && bucketMin - floorMin > 1) {
+      if (prefix) return isEn ? `${prefix} · ${floorMin}m+ left` : `${prefix} · 剩 ${floorMin}+ 分`;
+      return isEn ? `cache ${floorMin}m+ left` : `缓存剩 ${floorMin}+ 分`;
+    }
+    if (prefix) return isEn ? `${prefix} · ${bucketMin}m left` : `${prefix} · 剩 ${bucketMin} 分`;
+    return isEn ? `cache ${bucketMin}m left` : `缓存剩 ${bucketMin} 分`;
+  }
+
+  function formatUntilSlotLabel(expiresAt, awaiting, lang, uncertain) {
+    const isEn = typeof lang === "string" && lang.toLowerCase().startsWith("en");
+    const hhmm = formatClockTime(expiresAt, false);
+    const prefix = formatAwaitingPrefix(awaiting, lang);
+    if (uncertain) {
+      if (prefix) return isEn ? `${prefix} · ≤${hhmm}?` : `${prefix} · ≤${hhmm}?`;
+      return isEn ? `cache ≤${hhmm}?` : `缓存 ≤${hhmm}?`;
+    }
+    if (prefix) return isEn ? `${prefix} · until ${hhmm}` : `${prefix} · 至 ${hhmm}`;
+    return isEn ? `cache until ${hhmm}` : `缓存至 ${hhmm}`;
+  }
+
+  function formatBestEffortSlotLabel(elapsedMin, awaiting, lang) {
+    const isEn = typeof lang === "string" && lang.toLowerCase().startsWith("en");
+    const prefix = formatAwaitingPrefix(awaiting, lang);
+    if (elapsedMin <= 0) {
+      if (prefix) return isEn ? `${prefix} · best-effort` : `${prefix} · 尽力缓存`;
+      return isEn ? "just now · best-effort" : "刚刚 · 尽力缓存";
+    }
+    if (elapsedMin >= 480) {
+      if (prefix) return isEn ? `${prefix} 8h+ · best-effort` : `${prefix} 8+ 小时 · 尽力缓存`;
+      return isEn ? "idle 8h+ · best-effort" : "已停 8+ 小时 · 尽力缓存";
+    }
+    if (elapsedMin >= 60) {
+      const hrs = Math.floor(elapsedMin / 60);
+      if (prefix) return isEn ? `${prefix} ${hrs}h · best-effort` : `${prefix} ${hrs} 小时 · 尽力缓存`;
+      return isEn ? `idle ${hrs}h · best-effort` : `已停 ${hrs} 小时 · 尽力缓存`;
+    }
+    if (prefix) return isEn ? `${prefix} ${elapsedMin}m · best-effort` : `${prefix} ${elapsedMin} 分 · 尽力缓存`;
+    return isEn ? `idle ${elapsedMin}m · best-effort` : `已停 ${elapsedMin} 分 · 尽力缓存`;
+  }
+
+  function buildCountdownMinuteSteps(ttlMin, soonMin) {
+    const maxMin = Math.max(1, Math.ceil(ttlMin));
+    const stepSet = new Set([0, 1]);
+    if (soonMin >= 1 && soonMin <= maxMin) stepSet.add(soonMin);
+    if (maxMin <= 10) {
+      for (let m = 1; m <= maxMin; m += 1) stepSet.add(m);
+    } else {
+      // Strictly <= 16 total slots for any 10m < ttl <= 60m:
+      // 1-min resolution in the final 5m, 2-min steps up to 10m, 5-min steps up to 30m, 10-min steps up to 60m.
+      const grid = [1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 40, 50, 60];
+      for (const g of grid) {
+        if (g <= maxMin) stepSet.add(g);
+      }
+      stepSet.add(maxMin);
+    }
+    const sorted = Array.from(stepSet).sort((a, b) => b - a);
+    // Safety cap: keep <= MAX_CACHE_SCHEDULE_SLOTS (16) by dropping coarsest middle points if ever exceeded
+    while (sorted.length > MAX_CACHE_SCHEDULE_SLOTS) {
+      sorted.splice(1, 1);
+    }
+    return sorted;
+  }
+
+  /**
+   * Pure C-flip schedule builder.
+   * Produces at most 16 discrete visibility slots so Chromium does zero work between transitions.
+   */
+  function buildCacheSchedule(input) {
+    const opts = input && typeof input === "object" ? input : {};
+    const now = Number.isFinite(opts.now) ? Math.round(opts.now) : Date.now();
+    const lang = opts.lang || "zh";
+    const awaiting = opts.awaiting === "approval" || opts.awaiting === "input" ? opts.awaiting : null;
+    const mode = opts.mode || "countdown";
+
+    if (opts.kind === "model_switched") {
+      const isEn = typeof lang === "string" && lang.toLowerCase().startsWith("en");
+      const isHarnessOnly = opts.switchType === "harness";
+      return {
+        slots: [
+          {
+            index: 0,
+            at: now,
+            endAt: null,
+            delayOnMs: 0,
+            delayOffMs: null,
+            active: true,
+            tone: "expired",
+            dot: "hollow",
+            label: isHarnessOnly
+              ? isEn
+                ? "Harness switched · re-read"
+                : "换工具 · 将全量重读"
+              : isEn
+                ? "Model switched · re-read"
+                : "换模型 · 将全量重读",
+          },
+        ],
+        activeIndex: 0,
+        pendingFlips: 0,
+        expiresAt: null,
+        soonAt: null,
+      };
+    }
+
+    if (mode === "best_effort") {
+      const baseAnchor = Number.isFinite(opts.displayAnchorAt)
+        ? Math.min(now, Math.round(opts.displayAnchorAt))
+        : Number.isFinite(opts.anchorAt)
+          ? Math.min(now, Math.round(opts.anchorAt))
+          : now;
+      const milestonesMin = [0, 1, 2, 3, 5, 10, 15, 30, 60, 120, 240, 480];
+      const elapsedMs = Math.max(0, now - baseAnchor);
+      let activeMilestoneIdx = 0;
+      for (let i = 0; i < milestonesMin.length; i += 1) {
+        if (elapsedMs >= milestonesMin[i] * 60000) {
+          activeMilestoneIdx = i;
+        }
+      }
+      const rawSlots = [];
+      for (let i = activeMilestoneIdx; i < milestonesMin.length; i += 1) {
+        const m = milestonesMin[i];
+        const at = i === activeMilestoneIdx ? now : baseAnchor + m * 60000;
+        rawSlots.push({
+          at,
+          tone: "best_effort",
+          dot: "dashed",
+          label: formatBestEffortSlotLabel(m, awaiting, lang),
+        });
+      }
+      const slots = finalizeScheduleSlots(rawSlots, now);
+      return {
+        slots,
+        activeIndex: 0,
+        pendingFlips: Math.max(0, slots.length - 1),
+        expiresAt: null,
+        soonAt: null,
+      };
+    }
+
+    // Countdown mode (exact/observed OR uncertain completion-only upper-bound)
+    const isUncertain = opts.kind === "uncertain_countdown";
+    const rawTtlMs = Number.isFinite(opts.ttlMs) && opts.ttlMs > 0 ? Math.round(opts.ttlMs) : 300000;
+    const anchorAt = Number.isFinite(opts.anchorAt) ? Math.round(opts.anchorAt) : now;
+    const expiresAt = Number.isFinite(opts.expiresAt) ? Math.round(opts.expiresAt) : anchorAt + rawTtlMs;
+    const remainingMs = Math.max(0, expiresAt - now);
+    const ttlMs = Number.isFinite(opts.expiresAt) ? Math.max(rawTtlMs, remainingMs) : rawTtlMs;
+    const soonWindowMs = Math.min(600000, Math.max(60000, Math.round(ttlMs * 0.2)));
+    const soonAt = expiresAt - soonWindowMs;
+
+    if (opts.latchedExpired === true || now >= expiresAt) {
+      return {
+        slots: [
+          {
+            index: 0,
+            at: now,
+            endAt: null,
+            delayOnMs: 0,
+            delayOffMs: null,
+            active: true,
+            tone: "expired",
+            dot: "hollow",
+            label: formatCountdownSlotLabel(0, awaiting, lang, 0, false),
+          },
+        ],
+        activeIndex: 0,
+        pendingFlips: 0,
+        expiresAt,
+        soonAt,
+      };
+    }
+
+    const rawSlots = [];
+
+    if (ttlMs > 3600000) {
+      // TTL > 1h: show absolute clock time until soon window (10m), then exact 1-minute steps (12 slots total <= 16)
+      const tailSteps = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+      if (now < soonAt) {
+        rawSlots.push({
+          at: now,
+          tone: isUncertain ? "uncertain" : "warm",
+          dot: isUncertain ? "dashed" : "solid",
+          label: formatUntilSlotLabel(expiresAt, awaiting, lang, isUncertain),
+        });
+        for (const m of tailSteps) {
+          const at = m === 0 ? expiresAt : expiresAt - m * 60000;
+          if (at >= soonAt && at > now) {
+            rawSlots.push({
+              at,
+              tone: m === 0 ? "expired" : isUncertain ? "uncertain" : "soon",
+              dot: m === 0 ? "hollow" : isUncertain ? "dashed" : "solid",
+              label: formatCountdownSlotLabel(m, awaiting, lang, 0, isUncertain),
+            });
+          }
+        }
+      } else {
+        // Already inside the final 10 minutes
+        let activeIdx = 0;
+        for (let i = 0; i < tailSteps.length - 1; i += 1) {
+          const upper = tailSteps[i] * 60000;
+          const lower = tailSteps[i + 1] * 60000;
+          if (remainingMs <= upper && remainingMs > lower) {
+            activeIdx = i;
+            break;
+          }
+        }
+        for (let i = activeIdx; i < tailSteps.length; i += 1) {
+          const m = tailSteps[i];
+          const at = i === activeIdx ? now : m === 0 ? expiresAt : expiresAt - m * 60000;
+          rawSlots.push({
+            at,
+            tone: m === 0 ? "expired" : isUncertain ? "uncertain" : "soon",
+            dot: m === 0 ? "hollow" : isUncertain ? "dashed" : "solid",
+            label: formatCountdownSlotLabel(m, awaiting, lang, 0, isUncertain),
+          });
+        }
+      }
+    } else {
+      // TTL <= 60 min: discrete descending step buckets ending at 0 (expired)
+      const soonMin = Math.max(1, Math.round(soonWindowMs / 60000));
+      const steps = buildCountdownMinuteSteps(ttlMs / 60000, soonMin);
+      // steps is descending, e.g. [5, 4, 3, 2, 1, 0] or [30, 25, 20, 15, 10, 8, 6, 5, 4, 3, 2, 1, 0].
+      // Bucket steps[i] (for i < steps.length - 1) covers remaining in (steps[i+1]*60s, steps[i]*60s].
+      let activeIdx = 0;
+      for (let i = 0; i < steps.length - 1; i += 1) {
+        const lowerMs = steps[i + 1] * 60000;
+        if (remainingMs > lowerMs) {
+          activeIdx = i;
+          break;
+        }
+      }
+      for (let i = activeIdx; i < steps.length; i += 1) {
+        const m = steps[i];
+        const lowerMin = i + 1 < steps.length ? steps[i + 1] : 0;
+        const at =
+          i === activeIdx
+            ? now
+            : m === 0
+              ? expiresAt
+              : expiresAt - m * 60000;
+        const remAtSlot = Math.max(0, expiresAt - at);
+        const tone =
+          m === 0
+            ? "expired"
+            : isUncertain
+              ? "uncertain"
+              : remAtSlot <= soonWindowMs + 500
+                ? "soon"
+                : "warm";
+        rawSlots.push({
+          at,
+          tone,
+          dot: m === 0 ? "hollow" : isUncertain ? "dashed" : "solid",
+          label: formatCountdownSlotLabel(m, awaiting, lang, lowerMin, isUncertain),
+        });
+      }
+    }
+
+    const slots = finalizeScheduleSlots(rawSlots, now);
+    return {
+      slots,
+      activeIndex: 0,
+      pendingFlips: Math.max(0, slots.length - 1),
+      expiresAt,
+      soonAt,
+    };
+  }
+
+  function finalizeScheduleSlots(rawSlots, now) {
+    const limited = rawSlots.slice(0, MAX_CACHE_SCHEDULE_SLOTS);
+    const deduped = [];
+    for (let i = 0; i < limited.length; i += 1) {
+      const item = limited[i];
+      const delayOnMs = i === 0 ? 0 : Math.max(1, Math.round(item.at - now));
+      if (deduped.length > 0 && delayOnMs <= deduped[deduped.length - 1].delayOnMs) {
+        // Collapse instantaneous/duplicate transition timestamps onto the later state
+        if (deduped.length === 1) {
+          deduped[0] = { ...item, delayOnMs: 0 };
+        } else {
+          deduped[deduped.length - 1] = { ...item, delayOnMs: deduped[deduped.length - 1].delayOnMs };
+        }
+      } else {
+        deduped.push({ ...item, delayOnMs });
+      }
+    }
+    return deduped.map((item, idx) => {
+      const next = idx + 1 < deduped.length ? deduped[idx + 1] : null;
+      return {
+        index: idx,
+        at: item.at,
+        endAt: next ? next.at : null,
+        delayOnMs: item.delayOnMs,
+        delayOffMs: next ? next.delayOnMs : null,
+        active: idx === 0,
+        tone: item.tone,
+        dot: item.dot,
+        label: item.label,
+      };
+    });
+  }
+
+  /**
+   * Evaluate complete cache timer state for the active chat thread (pure, zero timers, zero writes).
+   */
+  function evaluateCacheState(input) {
+    const opts = input && typeof input === "object" ? input : {};
+    const now = Number.isFinite(opts.now) ? Math.round(opts.now) : Date.now();
+    const lang = opts.lang || "zh";
+    const marginMs =
+      typeof opts.marginMs === "number" && Number.isFinite(opts.marginMs) && opts.marginMs >= 0
+        ? Math.round(opts.marginMs)
+        : DEFAULT_CACHE_ANCHOR_MARGIN_MS;
+
+    if (!opts.enabled || opts.embedded) {
+      return { visible: false, reason: "disabled" };
+    }
+
+    const driver = typeof opts.driver === "string" && opts.driver.trim() ? opts.driver.trim() : null;
+    const providerInstanceId =
+      typeof opts.providerInstanceId === "string" && opts.providerInstanceId.trim()
+        ? opts.providerInstanceId.trim()
+        : null;
+    const model = typeof opts.model === "string" && opts.model.trim() ? opts.model.trim() : null;
+    const lastRunModel =
+      typeof opts.lastRunModel === "string" && opts.lastRunModel.trim() ? opts.lastRunModel.trim() : null;
+    const lastRunProviderInstanceId =
+      typeof opts.lastRunProviderInstanceId === "string" && opts.lastRunProviderInstanceId.trim()
+        ? opts.lastRunProviderInstanceId.trim()
+        : null;
+    const lastRunDriver =
+      typeof opts.lastRunDriver === "string" && opts.lastRunDriver.trim()
+        ? opts.lastRunDriver.trim()
+        : null;
+    const awaiting = opts.awaiting === "approval" || opts.awaiting === "input" ? opts.awaiting : null;
+    const working = Boolean(opts.working);
+    const compacting = Boolean(opts.compacting);
+    const context = opts.context && typeof opts.context === "object" ? opts.context : null;
+    const hasPriorRealUsage = Boolean(opts.hasPriorRealUsage);
+    const justCompacted = Boolean(
+      opts.justCompacted || isPostCompactionContext(context, hasPriorRealUsage),
+    );
+
+    // Feature-detect upstream exact cache fields if T3 adds them in a future version
+    const upstreamTtlMs =
+      typeof context?.promptCacheTtlMs === "number" && Number.isFinite(context.promptCacheTtlMs) && context.promptCacheTtlMs > 0
+        ? Math.round(context.promptCacheTtlMs)
+        : typeof context?.promptCache?.ttlMs === "number" &&
+            Number.isFinite(context.promptCache.ttlMs) &&
+            context.promptCache.ttlMs > 0
+          ? Math.round(context.promptCache.ttlMs)
+          : null;
+    const observedUpstreamTtlMs =
+      typeof opts.observedUpstreamTtlMs === "number" &&
+      Number.isFinite(opts.observedUpstreamTtlMs) &&
+      opts.observedUpstreamTtlMs > 0
+        ? Math.round(opts.observedUpstreamTtlMs)
+        : null;
+    const effectiveUpstreamTtlMs = upstreamTtlMs !== null ? upstreamTtlMs : observedUpstreamTtlMs;
+    const upstreamExpiresAt = parseTimestampMs(
+      context?.promptCacheExpiresAt ?? context?.promptCache?.expiresAt,
+    );
+    const upstreamRequestStartAt = parseTimestampMs(
+      context?.requestedAt ??
+        context?.requestStartedAt ??
+        context?.promptCache?.requestedAt ??
+        context?.promptCache?.requestStartedAt,
+    );
+    const upstreamDurationMs =
+      typeof context?.durationMs === "number" && Number.isFinite(context.durationMs) && context.durationMs > 0
+        ? Math.round(context.durationMs)
+        : null;
+
+    // Bound evaluation clock against wall-clock rollbacks using monotonic elapsed time
+    // and the activation's high-water mark for the same request.
+    let effectiveNow = now;
+    if (
+      typeof opts.nowMono === "number" &&
+      Number.isFinite(opts.nowMono) &&
+      typeof opts.observedAnchorMono === "number" &&
+      Number.isFinite(opts.observedAnchorMono) &&
+      typeof opts.observedAnchorWall === "number" &&
+      Number.isFinite(opts.observedAnchorWall)
+    ) {
+      const monoElapsed = Math.max(0, Math.round(opts.nowMono - opts.observedAnchorMono));
+      effectiveNow = Math.max(effectiveNow, Math.round(opts.observedAnchorWall) + monoElapsed);
+    }
+    if (typeof opts.highWaterNow === "number" && Number.isFinite(opts.highWaterNow)) {
+      let hwFloor = Math.round(opts.highWaterNow);
+      if (
+        typeof opts.nowMono === "number" &&
+        Number.isFinite(opts.nowMono) &&
+        typeof opts.highWaterMono === "number" &&
+        Number.isFinite(opts.highWaterMono)
+      ) {
+        hwFloor += Math.max(0, Math.round(opts.nowMono - opts.highWaterMono));
+      }
+      effectiveNow = Math.max(effectiveNow, hwFloor);
+    }
+    const latchedExpiredAt =
+      typeof opts.latchedExpiredAt === "number" && Number.isFinite(opts.latchedExpiredAt)
+        ? Math.round(opts.latchedExpiredAt)
+        : null;
+    const effectiveUpstreamExpiresAt =
+      upstreamExpiresAt !== null ? upstreamExpiresAt : parseTimestampMs(opts.observedUpstreamExpiresAt);
+
+    // Resolve policy strictly against the LAST-RUN harness & model so switching composer picker
+    // to another harness while idle never applies the new harness's override to the existing cache.
+    const effectiveDriver = lastRunDriver || driver;
+    const effectiveProviderInstanceId = lastRunProviderInstanceId || providerInstanceId;
+    const effectiveModel = lastRunModel || model;
+
+    const policy = resolveCachePolicy({
+      driver: effectiveDriver,
+      providerInstanceId: effectiveProviderInstanceId,
+      model: effectiveModel,
+      overrides: opts.overrides,
+      upstreamTtlMs: effectiveUpstreamTtlMs,
+      hasUpstreamExpiresAt: effectiveUpstreamExpiresAt !== null,
+    });
+
+    if (policy.mode === "off") {
+      return { visible: false, reason: "policy_off", policy };
+    }
+
+    if (compacting || justCompacted) {
+      return { visible: false, reason: "compacting", policy };
+    }
+
+    // awaiting takes strict priority over working (user approval / input pauses API traffic so cache ticks)
+    if (!awaiting && working) {
+      return { visible: false, reason: "working", policy };
+    }
+
+    const usedTokens =
+      context && typeof context.usedTokens === "number" && Number.isFinite(context.usedTokens) && context.usedTokens >= 0
+        ? Math.round(context.usedTokens)
+        : null;
+    const outputTokens =
+      context && typeof context.outputTokens === "number" && Number.isFinite(context.outputTokens) && context.outputTokens >= 0
+        ? Math.round(context.outputTokens)
+        : null;
+    const reportedInputTokens =
+      context && typeof context.lastInputTokens === "number" && Number.isFinite(context.lastInputTokens) && context.lastInputTokens >= 0
+        ? Math.round(context.lastInputTokens)
+        : context && typeof context.inputTokens === "number" && Number.isFinite(context.inputTokens) && context.inputTokens >= 0
+          ? Math.round(context.inputTokens)
+          : usedTokens !== null && outputTokens !== null
+            ? Math.max(0, usedTokens - outputTokens)
+            : null;
+    const promptInputTokens = reportedInputTokens;
+    const inputTokensUncertain = Boolean(
+      policy.minCacheTokens > 0 && promptInputTokens === null && usedTokens !== null,
+    );
+
+    if (promptInputTokens !== null && promptInputTokens < policy.minCacheTokens) {
+      return { visible: false, reason: "below_min_tokens", policy };
+    }
+    if (usedTokens !== null && usedTokens < policy.minCacheTokens) {
+      return { visible: false, reason: "below_min_tokens", policy };
+    }
+
+    const observedTurnStartAt =
+      typeof opts.observedTurnStartAt === "number" && Number.isFinite(opts.observedTurnStartAt)
+        ? Math.min(effectiveNow, Math.round(opts.observedTurnStartAt))
+        : null;
+    const observedTurnEndAt =
+      typeof opts.observedTurnEndAt === "number" && Number.isFinite(opts.observedTurnEndAt)
+        ? Math.min(effectiveNow, Math.round(opts.observedTurnEndAt))
+        : null;
+    const observedRequestStartAt =
+      typeof opts.observedRequestStartAt === "number" && Number.isFinite(opts.observedRequestStartAt)
+        ? Math.min(effectiveNow, Math.round(opts.observedRequestStartAt))
+        : null;
+
+    let anchorAt = null;
+    let displayAnchorAt = null;
+    let expiresAt = null;
+    let effectiveTtlMs = policy.ttlMs;
+    let anchorSource = null;
+    let anchorConfidence = null;
+    let appliedMarginMs = 0;
+
+    // Earliest local wall time at which this request was observed; pins clock-skewed future
+    // `requestedAt` values and upstream TTL tier sizing so rerenders never drift forward.
+    const obsWallRef =
+      typeof opts.observedAnchorWall === "number" && Number.isFinite(opts.observedAnchorWall)
+        ? Math.min(effectiveNow, Math.round(opts.observedAnchorWall))
+        : effectiveNow;
+
+    const effectiveUpstreamRequestStartAt =
+      upstreamRequestStartAt !== null
+        ? upstreamRequestStartAt
+        : parseTimestampMs(opts.observedUpstreamReqStart);
+
+    if (effectiveUpstreamExpiresAt !== null) {
+      expiresAt = effectiveUpstreamExpiresAt;
+      const effectiveRequestStartAt =
+        effectiveUpstreamRequestStartAt !== null &&
+        effectiveUpstreamRequestStartAt <= effectiveUpstreamExpiresAt
+          ? effectiveUpstreamRequestStartAt
+          : effectiveUpstreamRequestStartAt === null &&
+              observedRequestStartAt !== null &&
+              observedRequestStartAt <= effectiveUpstreamExpiresAt
+            ? observedRequestStartAt
+            : null;
+      const pinnedSpan =
+        typeof opts.observedPinnedUpstreamSpanMs === "number" &&
+        Number.isFinite(opts.observedPinnedUpstreamSpanMs) &&
+        opts.observedPinnedUpstreamSpanMs > 0
+          ? Math.round(opts.observedPinnedUpstreamSpanMs)
+          : 0;
+      const spanForTier = Math.max(pinnedSpan, Math.max(0, effectiveUpstreamExpiresAt - obsWallRef));
+      if (effectiveUpstreamTtlMs !== null) {
+        effectiveTtlMs = effectiveUpstreamTtlMs;
+      } else if (effectiveRequestStartAt !== null && effectiveUpstreamExpiresAt > effectiveRequestStartAt) {
+        effectiveTtlMs = effectiveUpstreamExpiresAt - effectiveRequestStartAt;
+      } else if (spanForTier > (effectiveTtlMs || 0)) {
+        if (spanForTier <= 5 * 60000) {
+          effectiveTtlMs = 5 * 60000;
+        } else if (spanForTier <= 30 * 60000) {
+          effectiveTtlMs = 30 * 60000;
+        } else if (spanForTier <= 60 * 60000) {
+          effectiveTtlMs = 60 * 60000;
+        } else {
+          effectiveTtlMs = Math.ceil(spanForTier / 3600000) * 3600000;
+        }
+      }
+      anchorAt =
+        effectiveRequestStartAt !== null
+          ? observedRequestStartAt !== null && effectiveRequestStartAt > obsWallRef
+            ? Math.min(obsWallRef, observedRequestStartAt)
+            : Math.min(obsWallRef, effectiveRequestStartAt)
+          : effectiveTtlMs
+            ? effectiveUpstreamExpiresAt - effectiveTtlMs
+            : effectiveUpstreamExpiresAt;
+      displayAnchorAt = Math.min(effectiveNow, anchorAt);
+      anchorSource = "upstream";
+      anchorConfidence = "exact";
+      appliedMarginMs = 0;
+    } else if (effectiveUpstreamRequestStartAt !== null) {
+      const clampedStart =
+        observedRequestStartAt !== null && effectiveUpstreamRequestStartAt > obsWallRef
+          ? Math.min(obsWallRef, observedRequestStartAt)
+          : Math.min(obsWallRef, effectiveUpstreamRequestStartAt);
+      anchorAt = clampedStart;
+      displayAnchorAt = clampedStart;
+      anchorSource = "upstream";
+      anchorConfidence = "exact";
+      appliedMarginMs = 0;
+    } else {
+      const ctxUpdatedAt =
+        typeof opts.clampedContextUpdatedAt === "number" && Number.isFinite(opts.clampedContextUpdatedAt)
+          ? Math.min(effectiveNow, Math.round(opts.clampedContextUpdatedAt))
+          : parseTimestampMs(context?.updatedAt);
+      if (ctxUpdatedAt !== null) {
+        const clampedUpdated = Math.min(effectiveNow, ctxUpdatedAt);
+        displayAnchorAt = clampedUpdated;
+        if (upstreamDurationMs !== null) {
+          anchorAt = clampedUpdated - upstreamDurationMs;
+          appliedMarginMs = upstreamDurationMs;
+          anchorSource = "context_duration";
+          anchorConfidence = "exact";
+        } else if (observedRequestStartAt !== null && observedRequestStartAt <= clampedUpdated) {
+          // Live-observed message_start timestamp for this exact request.
+          anchorAt = observedRequestStartAt;
+          appliedMarginMs = clampedUpdated - observedRequestStartAt;
+          anchorSource = "request_start";
+          anchorConfidence = "exact";
+        } else if (
+          observedTurnStartAt !== null &&
+          observedTurnStartAt <= clampedUpdated &&
+          clampedUpdated - observedTurnStartAt <= marginMs
+        ) {
+          // Short live-observed turn: turn start is a tight conservative lower bound.
+          anchorAt = observedTurnStartAt;
+          appliedMarginMs = clampedUpdated - observedTurnStartAt;
+          anchorSource = "observed_turn";
+          anchorConfidence = "observed_turn";
+        } else {
+          // Request start is unknown (only completion timestamp `updatedAt` available, or a long
+          // turn without an observed message_start): never fabricate updatedAt - 60s as a warm
+          // countdown; expose completion time as an upper-bound uncertain window.
+          anchorAt = clampedUpdated;
+          appliedMarginMs = 0;
+          anchorSource = "completion_only";
+          anchorConfidence = "unknown_start";
+        }
+      } else if (observedRequestStartAt !== null) {
+        const clampedObservedStart = Math.min(obsWallRef, observedRequestStartAt);
+        anchorAt = clampedObservedStart;
+        displayAnchorAt = clampedObservedStart;
+        anchorSource = "request_start";
+        anchorConfidence = "exact";
+        appliedMarginMs = 0;
+      } else if (observedTurnEndAt !== null) {
+        displayAnchorAt = observedTurnEndAt;
+        if (
+          observedTurnStartAt !== null &&
+          observedTurnStartAt <= observedTurnEndAt &&
+          observedTurnEndAt - observedTurnStartAt <= marginMs
+        ) {
+          anchorAt = observedTurnStartAt;
+          appliedMarginMs = observedTurnEndAt - observedTurnStartAt;
+          anchorSource = "observed_turn";
+          anchorConfidence = "observed_turn";
+        } else {
+          anchorAt = observedTurnEndAt;
+          appliedMarginMs = 0;
+          anchorSource = "completion_only";
+          anchorConfidence = "unknown_start";
+        }
+      }
+    }
+
+    if (anchorAt === null) {
+      return { visible: false, reason: "no_anchor", policy };
+    }
+
+    const instanceSwitched = Boolean(
+      lastRunProviderInstanceId &&
+        providerInstanceId &&
+        lastRunProviderInstanceId !== providerInstanceId,
+    );
+    const modelSwitched = Boolean(
+      lastRunModel && model && normalizeModelKey(lastRunModel) !== normalizeModelKey(model),
+    );
+    const switched = instanceSwitched || modelSwitched;
+    const switchType = instanceSwitched && !modelSwitched ? "harness" : modelSwitched ? "model" : null;
+    const rawExpiresAt =
+      policy.mode === "countdown"
+        ? expiresAt !== null
+          ? expiresAt
+          : anchorAt + (effectiveTtlMs || 300000)
+        : null;
+    const latchedExpired = Boolean(
+      opts.latchedExpired === true ||
+        (latchedExpiredAt !== null && rawExpiresAt !== null && rawExpiresAt <= latchedExpiredAt),
+    );
+    const isDefinitelyExpired = Boolean(
+      policy.mode === "countdown" && (latchedExpired || (rawExpiresAt !== null && effectiveNow >= rawExpiresAt)),
+    );
+    const kind = switched
+      ? "model_switched"
+      : policy.mode === "best_effort"
+        ? "best_effort"
+        : anchorConfidence === "unknown_start" && !isDefinitelyExpired
+          ? "uncertain_countdown"
+          : "countdown";
+
+    const schedule = buildCacheSchedule({
+      kind,
+      switchType,
+      mode: policy.mode,
+      anchorAt,
+      displayAnchorAt,
+      expiresAt,
+      ttlMs: effectiveTtlMs,
+      awaiting,
+      latchedExpired,
+      now: effectiveNow,
+      lang,
+    });
+
+    const activeSlot = schedule.slots[schedule.activeIndex] || schedule.slots[0];
+    return {
+      visible: true,
+      kind,
+      switchType,
+      mode: policy.mode,
+      policy,
+      driver: effectiveDriver,
+      providerInstanceId: effectiveProviderInstanceId,
+      currentProviderInstanceId: providerInstanceId,
+      providerDisplayName:
+        typeof opts.providerDisplayName === "string" && opts.providerDisplayName.trim()
+          ? opts.providerDisplayName.trim()
+          : null,
+      model,
+      lastRunModel,
+      lastRunProviderInstanceId,
+      awaiting,
+      usedTokens,
+      promptInputTokens,
+      inputTokensUncertain,
+      attributionUncertain: Boolean(opts.attributionUncertain),
+      anchorAt,
+      displayAnchorAt,
+      expiresAt: schedule.expiresAt,
+      soonAt: schedule.soonAt,
+      ttlMs: effectiveTtlMs,
+      anchorSource,
+      anchorConfidence,
+      appliedMarginMs,
+      effectiveNow,
+      latchedExpired,
+      tone: activeSlot ? activeSlot.tone : "expired",
+      dot: activeSlot ? activeSlot.dot : "hollow",
+      label: activeSlot ? activeSlot.label : "",
+      schedule,
+    };
+  }
+
+  function formatCacheBasisLabel(basis, lang) {
+    const isEn = typeof lang === "string" && lang.toLowerCase().startsWith("en");
+    switch (basis) {
+      case "reported":
+        return isEn ? "reported by T3" : "T3 实报";
+      case "documented":
+        return isEn ? "documented" : "官方文档";
+      case "override":
+        return isEn ? "custom" : "自定义";
+      case "best_effort":
+        return isEn ? "best-effort" : "尽力缓存";
+      case "assumed":
+        return isEn ? "assumed default" : "默认假定";
+      default:
+        return isEn ? "unknown" : "未知";
+    }
+  }
+
+  function formatCacheTooltip(cacheState, nowWall, lang, extraLine) {
+    if (!cacheState || !cacheState.visible) return extraLine || "";
+    const isEn = typeof lang === "string" && lang.toLowerCase().startsWith("en");
+    const now = Number.isFinite(nowWall) ? Math.round(nowWall) : Date.now();
+    const asOf = formatClockTime(now, true);
+    const familyName = isEn ? cacheState.policy.labelEn : cacheState.policy.labelZh;
+    const basisText = formatCacheBasisLabel(cacheState.policy.basis, lang);
+    const tokCount = cacheState.promptInputTokens ?? cacheState.usedTokens;
+    const tokStr = formatTokenCount(tokCount);
+    const tokNote = cacheState.inputTokensUncertain
+      ? isEn
+        ? " (total context; prompt input count unreported)"
+        : "（含输出总量，宿主未单独上报输入 token）"
+      : "";
+    const dwellStart =
+      cacheState.mode === "best_effort" || cacheState.anchorConfidence === "unknown_start"
+        ? (cacheState.displayAnchorAt ?? cacheState.anchorAt ?? now)
+        : (cacheState.anchorAt ?? now);
+    const dwellMs = Math.max(0, now - dwellStart);
+    const dwellStr = formatExactDwell(dwellMs, lang);
+    const startClock = formatClockTime(dwellStart, true);
+
+    const lines = [];
+    if (cacheState.kind === "model_switched") {
+      if (cacheState.switchType === "harness") {
+        if (isEn) {
+          lines.push(
+            `Harness switched from ${cacheState.lastRunProviderInstanceId} to ${cacheState.currentProviderInstanceId} — caches are not shared across harnesses, so the next turn will re-read full context${tokStr ? ` (~${tokStr} tokens${tokNote})` : ""}.`,
+          );
+          lines.push(`Dwell ${dwellStr} (since ${startClock}) · as of ${asOf}`);
+        } else {
+          lines.push(
+            `工具已从 ${cacheState.lastRunProviderInstanceId} 切换为 ${cacheState.currentProviderInstanceId}（不同 Harness 不共享缓存，下次发送将全量重读${tokStr ? ` ≈${tokStr} tokens${tokNote}` : ""}）`,
+          );
+          lines.push(`已停留 ${dwellStr}（上次请求 ${startClock} 起）· 截至 ${asOf}`);
+        }
+      } else if (isEn) {
+        lines.push(
+          `Model switched from ${cacheState.lastRunModel} to ${cacheState.model} — caches are per-model, so the next turn will re-read full context${tokStr ? ` (~${tokStr} tokens${tokNote})` : ""}.`,
+        );
+        lines.push(`Dwell ${dwellStr} (since ${startClock}) · as of ${asOf}`);
+      } else {
+        lines.push(
+          `模型已从 ${cacheState.lastRunModel} 切换为 ${cacheState.model}（不同模型不共享缓存，下次发送将全量重读${tokStr ? ` ≈${tokStr} tokens${tokNote}` : ""}）`,
+        );
+        lines.push(`已停留 ${dwellStr}（上次请求 ${startClock} 起）· 截至 ${asOf}`);
+      }
+    } else if (cacheState.mode === "best_effort") {
+      if (isEn) {
+        lines.push(`Dwell ${dwellStr} (since ${startClock}) · ${familyName} (best-effort, no fixed TTL)`);
+        lines.push(
+          tokStr
+            ? `Current context ~${tokStr} tokens${tokNote} · as of ${asOf}`
+            : `As of ${asOf}`,
+        );
+        lines.push(
+          "Implicit cache may be evicted anytime; switching model or editing history also invalidates cache.",
+        );
+      } else {
+        lines.push(`已停留 ${dwellStr}（上次完成 ${startClock} 起）· ${familyName}（尽力缓存，无固定清空时限）`);
+        lines.push(
+          tokStr ? `当前上下文 ≈${tokStr} tokens${tokNote} · 截至 ${asOf}` : `截至 ${asOf}`,
+        );
+        lines.push("隐式缓存随时可能被服务端回收；换模型 / 改 effort / 编辑历史也会失效");
+      }
+    } else {
+      const hasTtlWindow = Number.isFinite(cacheState.ttlMs) && cacheState.ttlMs > 0;
+      const ttlLabel = hasTtlWindow ? formatTtlWindowLabel(cacheState.ttlMs, lang) : "";
+      const expClock = cacheState.expiresAt ? formatClockTime(cacheState.expiresAt, true) : "";
+      const isExpiredNow =
+        cacheState.latchedExpired === true ||
+        (cacheState.expiresAt !== null && now >= cacheState.expiresAt);
+      const hasUnknownStart = cacheState.anchorConfidence === "unknown_start";
+      if (isEn) {
+        const windowPart = hasTtlWindow ? `${ttlLabel} window` : "reported expiry";
+        if (hasUnknownStart) {
+          lines.push(
+            `Since completion ${dwellStr} (completed ${startClock}; request start unknown) · ${windowPart} (${familyName} · ${basisText})`,
+          );
+        } else {
+          lines.push(
+            `Dwell ${dwellStr} (request start ${startClock}) · ${windowPart} (${familyName} · ${basisText})`,
+          );
+        }
+        if (isExpiredNow) {
+          lines.push(
+            tokStr
+              ? `Cache window likely expired (~${tokStr} tokens${tokNote} will re-read) · as of ${asOf}`
+              : `Cache window likely expired · as of ${asOf}`,
+          );
+        } else if (hasUnknownStart) {
+          lines.push(
+            tokStr
+              ? `Cache may already be expired if generation ran long; latest possible expiry ≤${expClock} (~${tokStr} tokens${tokNote}) · as of ${asOf}`
+              : `Cache may already be expired if generation ran long; latest possible expiry ≤${expClock} · as of ${asOf}`,
+          );
+        } else {
+          lines.push(
+            tokStr
+              ? `Send by ~${expClock} to reuse ~${tokStr} tokens${tokNote} · as of ${asOf}`
+              : `Send by ~${expClock} to keep cache warm · as of ${asOf}`,
+          );
+        }
+        if (cacheState.attributionUncertain) {
+          lines.push("Last run completed off-screen without reported harness identity.");
+        }
+        lines.push(
+          "Time-based estimate only; switching model/effort/fast mode or editing history also invalidates cache.",
+        );
+      } else {
+        const windowPartZh = hasTtlWindow ? `窗口 ${ttlLabel}` : "实报过期时间";
+        if (hasUnknownStart) {
+          lines.push(
+            `距上次完成已停留 ${dwellStr}（完成于 ${startClock}，未观测到请求开始时间）· ${windowPartZh}（${familyName} · ${basisText}）`,
+          );
+        } else {
+          lines.push(
+            `已停留 ${dwellStr}（上次请求 ${startClock} 起）· ${windowPartZh}（${familyName} · ${basisText}）`,
+          );
+        }
+        if (isExpiredNow) {
+          lines.push(
+            tokStr
+              ? `缓存窗口预计已过（下次发送将重读 ≈${tokStr} tokens${tokNote}）· 截至 ${asOf}`
+              : `缓存窗口预计已过 · 截至 ${asOf}`,
+          );
+        } else if (hasUnknownStart) {
+          lines.push(
+            tokStr
+              ? `若该轮生成耗时较长，缓存可能已失效；最晚过期时间 ≤${expClock}（≈${tokStr} tokens${tokNote}）· 截至 ${asOf}`
+              : `若该轮生成耗时较长，缓存可能已失效；最晚过期时间 ≤${expClock} · 截至 ${asOf}`,
+          );
+        } else {
+          lines.push(
+            tokStr
+              ? `约 ${expClock} 前发送可复用 ≈${tokStr} tokens${tokNote} · 截至 ${asOf}`
+              : `约 ${expClock} 前发送预计仍可命中缓存 · 截至 ${asOf}`,
+          );
+        }
+        if (cacheState.attributionUncertain) {
+          lines.push("上一轮在后台完成且宿主未上报执行工具，下次发送后恢复精确跟踪");
+        }
+        lines.push("仅按时间估算；换模型 / 改 effort / 切 fast / 编辑历史也会失效");
+      }
+    }
+
+    if (extraLine) {
+      lines.push(extraLine);
+    }
+    return lines.join("\n");
+  }
+
+  function formatCacheAriaLabel(cacheState, lang, screenTimeAria) {
+    if (!cacheState || !cacheState.visible) return screenTimeAria || "";
+    const isEn = typeof lang === "string" && lang.toLowerCase().startsWith("en");
+    const familyName = isEn ? cacheState.policy.labelEn : cacheState.policy.labelZh;
+    let cachePart;
+    if (cacheState.kind === "model_switched") {
+      if (cacheState.switchType === "harness") {
+        cachePart = isEn
+          ? `Harness switched from ${cacheState.lastRunProviderInstanceId} to ${cacheState.currentProviderInstanceId}, next turn will re-read context`
+          : `工具已从 ${cacheState.lastRunProviderInstanceId} 切换为 ${cacheState.currentProviderInstanceId}，下次发送将全量重读上下文`;
+      } else {
+        cachePart = isEn
+          ? `Model switched from ${cacheState.lastRunModel} to ${cacheState.model}, next turn will re-read context`
+          : `模型已从 ${cacheState.lastRunModel} 切换为 ${cacheState.model}，下次发送将全量重读上下文`;
+      }
+    } else if (cacheState.mode === "best_effort") {
+      const since = formatClockTime(cacheState.displayAnchorAt ?? cacheState.anchorAt, false);
+      cachePart = isEn
+        ? `${familyName} best-effort cache, last completed at ${since}`
+        : `${familyName} 尽力缓存，上次完成于 ${since}`;
+    } else if (cacheState.kind === "uncertain_countdown") {
+      const exp = cacheState.expiresAt ? formatClockTime(cacheState.expiresAt, false) : "";
+      cachePart = isEn
+        ? `${familyName} prompt cache start unknown, latest possible expiry ${exp}`
+        : `${familyName} 缓存请求开始时间未知，最晚过期约 ${exp}`;
+    } else {
+      const exp = cacheState.expiresAt ? formatClockTime(cacheState.expiresAt, false) : "";
+      cachePart = isEn
+        ? `${familyName} prompt cache window estimated until ${exp}`
+        : `${familyName} 缓存窗口预计至 ${exp}`;
+    }
+    if (screenTimeAria) {
+      return isEn ? `${cachePart}; ${screenTimeAria}` : `${cachePart}；${screenTimeAria}`;
+    }
+    return isEn
+      ? `${cachePart} (click to open Screen Time settings)`
+      : `${cachePart}（点击打开屏幕时间设置）`;
+  }
+
+  /**
+   * Pure C-flip schedule builder for the Screen Time corner pill.
+   * Zero JS timers, zero continuous animations: emits discrete 1ms visibility slots
+   * at exact 1-second boundaries under 1 minute, exact 1-minute boundaries at >= 1 minute,
+   * and an optional terminal paused-dot slot at `remainingIdleMs`.
+   */
+  function buildScreenTimeSchedule(input) {
+    const opts = input && typeof input === "object" ? input : {};
+    const baseMs = Number.isFinite(opts.baseMs) && opts.baseMs > 0 ? Math.floor(opts.baseMs) : 0;
+    const running = Boolean(opts.running);
+    const lang = opts.lang || "zh";
+    const rawRem = opts.remainingIdleMs;
+    const hasFinitePause = typeof rawRem === "number" && Number.isFinite(rawRem);
+
+    if (!running || (hasFinitePause && rawRem <= 0)) {
+      return {
+        slots: [
+          {
+            index: 0,
+            delayOnMs: 0,
+            delayOffMs: null,
+            active: true,
+            paused: true,
+            label: formatDuration(baseMs, lang),
+          },
+        ],
+        activeIndex: 0,
+        pendingFlips: 0,
+        horizonMs: 0,
+        pausedAtMs: 0,
+      };
+    }
+
+    const pauseDelay = hasFinitePause ? Math.max(1, Math.round(rawRem)) : Infinity;
+    const rawSlots = [
+      {
+        delayOnMs: 0,
+        paused: false,
+        label: formatDuration(baseMs, lang),
+      },
+    ];
+
+    let curMs = baseMs;
+    const maxActiveSlots = MAX_SCREEN_TIME_SLOTS - (hasFinitePause ? 1 : 0);
+
+    // Sub-minute phase: exact 1-second transitions until 60s (1m) or pauseDelay
+    while (curMs < 60000 && rawSlots.length < maxActiveSlots) {
+      const nextMs = (Math.floor(curMs / 1000) + 1) * 1000;
+      const delay = nextMs - baseMs;
+      if (delay >= pauseDelay) break;
+      rawSlots.push({
+        delayOnMs: delay,
+        paused: false,
+        label: formatDuration(nextMs, lang),
+      });
+      curMs = nextMs;
+    }
+
+    // Minute-and-above phase: exact 1-minute transitions when within slot budget,
+    // or uniform adaptive minute stride across long idle caps (e.g. 60m/120m with auto-pause off)
+    // so the pill never freezes in a dead zone before reaching `pauseDelay`.
+    if (curMs >= 60000 && rawSlots.length < maxActiveSlots) {
+      const remainingSlots = maxActiveSlots - rawSlots.length;
+      if (hasFinitePause) {
+        const endMs = baseMs + pauseDelay;
+        const firstNextMin = (Math.floor(curMs / 60000) + 1) * 60000;
+        if (firstNextMin < endMs) {
+          const totalMinSteps = Math.floor((endMs - 1 - firstNextMin) / 60000) + 1;
+          const strideMin = Math.max(1, Math.ceil(totalMinSteps / remainingSlots));
+          for (
+            let nextMs = firstNextMin;
+            nextMs < endMs && rawSlots.length < maxActiveSlots;
+            nextMs += strideMin * 60000
+          ) {
+            const delay = nextMs - baseMs;
+            if (delay >= pauseDelay) break;
+            rawSlots.push({
+              delayOnMs: delay,
+              paused: false,
+              label: formatDuration(nextMs, lang),
+            });
+            curMs = nextMs;
+          }
+        }
+      } else {
+        const cap = Math.min(maxActiveSlots, rawSlots.length + 30);
+        while (rawSlots.length < cap) {
+          const nextMs = (Math.floor(curMs / 60000) + 1) * 60000;
+          rawSlots.push({
+            delayOnMs: nextMs - baseMs,
+            paused: false,
+            label: formatDuration(nextMs, lang),
+          });
+          curMs = nextMs;
+        }
+      }
+    }
+
+    // Terminal paused-dot slot when the active idle limit expires
+    if (hasFinitePause) {
+      rawSlots.push({
+        delayOnMs: pauseDelay,
+        paused: true,
+        label: formatDuration(baseMs + pauseDelay, lang),
+      });
+    }
+
+    // Deduplicate any coincident transition delays onto the later state (strictly monotonic delays)
+    const deduped = [];
+    for (let i = 0; i < rawSlots.length; i += 1) {
+      const item = rawSlots[i];
+      const delayOnMs = i === 0 ? 0 : Math.max(1, Math.round(item.delayOnMs));
+      if (deduped.length > 0 && delayOnMs <= deduped[deduped.length - 1].delayOnMs) {
+        deduped[deduped.length - 1] = {
+          ...item,
+          delayOnMs: deduped[deduped.length - 1].delayOnMs,
+        };
+      } else {
+        deduped.push({ ...item, delayOnMs });
+      }
+    }
+
+    const slots = deduped.map((item, idx) => {
+      const next = idx + 1 < deduped.length ? deduped[idx + 1] : null;
+      return {
+        index: idx,
+        delayOnMs: item.delayOnMs,
+        delayOffMs: next ? next.delayOnMs : null,
+        active: idx === 0,
+        paused: Boolean(item.paused),
+        label: item.label,
+      };
+    });
+
+    const lastDelay = slots.length > 0 ? slots[slots.length - 1].delayOnMs : 0;
+    return {
+      slots,
+      activeIndex: 0,
+      pendingFlips: Math.max(0, slots.length - 1),
+      horizonMs: lastDelay,
+      pausedAtMs: hasFinitePause ? pauseDelay : null,
+    };
+  }
+
   return {
     DEFAULT_MIN_SPAN_MS,
     DEFAULT_SLEEP_DRIFT_MS,
     DEFAULT_ACTIVITY_THROTTLE_MS,
     DEFAULT_CHECKPOINT_MS,
+    DEFAULT_INACTIVITY_PAUSE_MS,
+    DEFAULT_INACTIVITY_PAUSE_ENABLED,
+    DEFAULT_SHOW_CACHE_TIMER,
+    DEFAULT_CACHE_ANCHOR_MARGIN_MS,
+    MAX_CACHE_SCHEDULE_SLOTS,
+    MAX_SCREEN_TIME_SLOTS,
+    MAX_CACHE_TTL_OVERRIDE_MINUTES,
     VALID_IDLE_CAP_MINUTES,
     DEFAULT_IDLE_CAP_MINUTES,
     VALID_RETENTION_DAYS,
@@ -1899,6 +4550,25 @@ const ScreenTimeLogic = (() => {
     buildJsonExport,
     buildCsvRows,
     buildCsvExport,
+    sanitizeCacheTtlOverrideValue,
+    sanitizeCacheTtlOverrides,
+    cacheTtlOverridesEqual,
+    normalizeModelFamilySlug,
+    classifyCacheFamily,
+    resolveCachePolicy,
+    formatTtlWindowLabel,
+    formatCacheBasisLabel,
+    getCacheTtlOptionsForFamily,
+    isPostCompactionContext,
+    deriveThreadCacheObservation,
+    formatClockTime,
+    formatTokenCount,
+    formatExactDwell,
+    buildScreenTimeSchedule,
+    buildCacheSchedule,
+    evaluateCacheState,
+    formatCacheTooltip,
+    formatCacheAriaLabel,
   };
 })();
 

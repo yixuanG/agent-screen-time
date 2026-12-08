@@ -384,6 +384,51 @@ function textContent(tree) {
   return "";
 }
 
+/**
+ * Evaluate which `.t3x-st-time-slot` inside a rendered CornerPill tree is visible at `elapsedMs`
+ * according to Chromium's exact `1ms step-start forwards` C-flip visibility semantics.
+ * Asserts that strictly ONE slot is visible at `elapsedMs`.
+ */
+function visibleScreenTimeSlot(tree, elapsedMs = 0) {
+  const slots = findNodes(tree, (n) =>
+    String(n.props?.className || "").includes("t3x-st-time-slot"),
+  );
+  assert.ok(slots.length >= 1, "expected at least one .t3x-st-time-slot");
+  const visible = [];
+  for (const sl of slots) {
+    const st = sl.props.style || {};
+    const names = String(st.animationName || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const delays = String(st.animationDelay || "")
+      .split(",")
+      .map((s) => Number.parseFloat(s.trim()));
+    let isVis = st.visibility === "visible";
+    for (let i = 0; i < names.length; i += 1) {
+      const d = delays[i];
+      if (!Number.isFinite(d)) continue;
+      if (elapsedMs >= d) {
+        if (names[i] === "t3x-st-flip-on") isVis = true;
+        else if (names[i] === "t3x-st-flip-off") isVis = false;
+      }
+    }
+    if (isVis) visible.push(sl);
+  }
+  assert.equal(
+    visible.length,
+    1,
+    `expected strictly 1 visible screen-time slot at ${elapsedMs}ms, got ${visible.length}`,
+  );
+  const active = visible[0];
+  return {
+    label: textContent(active),
+    paused: String(active.props.className || "").includes("is-paused"),
+    slot: active,
+    totalSlots: slots.length,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // 1. Packaging & Static Invariants
 // ---------------------------------------------------------------------------
@@ -429,13 +474,18 @@ test("zero timers anywhere in production entries.web scripts", () => {
   }
 });
 
-test("styles.css uses T3 theme CSS variables and includes html.dark rules", () => {
+test("styles.css uses T3 theme CSS variables, includes html.dark rules, and enforces zero continuous animations", () => {
   const css = read("styles.css");
   assert.ok(css.includes("var(--foreground)"));
   assert.ok(css.includes("var(--muted-foreground)"));
   assert.ok(css.includes("var(--border)"));
   assert.ok(css.includes("var(--muted)"));
   assert.ok(css.includes("html.dark"));
+  // C-flip low-power invariants: no infinite animations, no @property (shadow DOM incompatible & 60fps burn)
+  assert.equal(/\binfinite\b/i.test(css), false, "styles.css must never contain infinite animations");
+  assert.equal(/@property\b/i.test(css), false, "styles.css must never register @property animations");
+  assert.ok(css.includes("@keyframes t3x-st-flip-on"));
+  assert.ok(css.includes("@keyframes t3x-st-flip-off"));
 });
 
 // ---------------------------------------------------------------------------
@@ -1047,6 +1097,9 @@ test("storage reads are immutable, corrupted shapes repair without throwing, and
   assert.deepEqual(prefs, {
     trackingEnabled: true,
     showCornerPill: true,
+    inactivityPauseEnabled: true,
+    showCacheTimer: false,
+    cacheTtlOverrides: {},
     retentionDays: 90,
     maxIdleCapMinutes: 30,
   });
@@ -1352,13 +1405,30 @@ test("end-to-end mock host lifecycle: 0 runtime timers, 0 streaming writes, full
     assert.equal(typeof slots.get("chat.overlay"), "function");
     assert.equal(typeof registeredSettings, "function");
 
-    // Verify strictly NO pointermove / mousemove listeners, and passive capture on activity events
-    assert.equal(docListeners.has("pointermove"), false);
+    // Verify NO raw scroll/scrollend or mousemove listeners, and passive capture on all human activity events
+    assert.equal(docListeners.has("scroll"), false);
+    assert.equal(docListeners.has("scrollend"), false);
     assert.equal(docListeners.has("mousemove"), false);
     assert.equal(winListeners.has("pointermove"), false);
-    for (const evt of ["pointerdown", "keydown", "wheel", "touchstart"]) {
+    for (const evt of [
+      "pointermove",
+      "pointerdown",
+      "pointerup",
+      "click",
+      "wheel",
+      "touchstart",
+      "touchmove",
+      "keydown",
+      "beforeinput",
+      "input",
+      "compositionstart",
+      "compositionupdate",
+      "compositionend",
+      "paste",
+      "drop",
+    ]) {
       const entries = Array.from(docListeners.get(evt)?.values() || []);
-      assert.equal(entries.length, 1);
+      assert.equal(entries.length, 1, `Expected 1 document listener for ${evt}`);
       assert.deepEqual(entries[0], { capture: true, passive: true });
     }
 
@@ -1456,7 +1526,13 @@ test("end-to-end mock host lifecycle: 0 runtime timers, 0 streaming writes, full
     // Re-render overlay to read live elapsed (20s saved + 40s live = 1m!)
     const pillTree = mainRoot.rerender();
     assert.equal(pillTree.tag, "button");
-    assert.equal(textContent(pillTree), "1m");
+    const activeSlotAt0 = visibleScreenTimeSlot(pillTree, 0);
+    assert.equal(activeSlotAt0.label, "1m");
+    assert.equal(activeSlotAt0.paused, false);
+    // At +20s of inactivity (40s already elapsed since focus), C-flip automatically flips dot to paused!
+    const pausedSlotAt20s = visibleScreenTimeSlot(pillTree, 20_000);
+    assert.equal(pausedSlotAt20s.label, "1m");
+    assert.equal(pausedSlotAt20s.paused, true);
     pillTree.props.onClick();
     assert.equal(openSettingsCalls, 1);
 
@@ -2050,13 +2126,18 @@ test("Codex Group 2: sub-minSpanMs clock jump visit preservation, post-expiry cl
         model: "opus",
       });
 
-      // Advance 45s across midnight to 2026-07-16 00:00:15 while span is STILL OPEN
+      // Advance 45s across midnight to 2026-07-16 00:00:15 while span is STILL OPEN:
+      // CornerPill shows continuous thread total (45s via C-flip, never dropping to 0s at midnight!),
+      // while tooltip & daily storage preserve exact midnight split (30s yesterday, 15s today).
       fakeWall += 45_000;
       fakeMono += 45_000;
       const livePill = root.rerender();
-      assert.equal(textContent(livePill), "15s");
+      assert.equal(visibleScreenTimeSlot(livePill, 45_000).label, "45s");
+      assert.ok(livePill.props.title.includes("45s"));
+      assert.ok(livePill.props.title.includes("today: 15s"));
 
-      // Commit via blur at 00:00:15 -> yesterday gets 30s (1 visit), today gets 15s (0 visits), pill still says 15s!
+      // Commit via blur at 00:00:15 -> yesterday gets 30s (1 visit), today gets 15s (0 visits),
+      // and paused CornerPill continuously displays 45s (30s prior + 15s today)!
       blurHandler();
       const day1 = Storage.getDayBucket(storage, "2026-07-15");
       const day2 = Storage.getDayBucket(storage, "2026-07-16");
@@ -2064,7 +2145,11 @@ test("Codex Group 2: sub-minSpanMs clock jump visit preservation, post-expiry cl
       assert.equal(day1.threads["local/t-midnight"].visits, 1);
       assert.equal(day2.threads["local/t-midnight"].ms, 15_000);
       assert.equal(day2.threads["local/t-midnight"].visits, 0);
-      assert.equal(textContent(root.rerender()), "15s");
+      const afterBlurPill = root.rerender();
+      assert.equal(visibleScreenTimeSlot(afterBlurPill, 0).label, "45s");
+      assert.equal(visibleScreenTimeSlot(afterBlurPill, 0).paused, true);
+      assert.ok(afterBlurPill.props.title.includes("45s"));
+      assert.ok(afterBlurPill.props.title.includes("today: 15s"));
 
       dispose();
     } finally {
@@ -2881,7 +2966,13 @@ test("Codex R2 #1: delayed Draft A -> Draft B handoff (1s not 6s), retained save
     // Promote in-place via history.replaceState without changing overlay threadKey!
     globalThis.window.history.replaceState(null, "", "#/local/preallocated-id");
     advance(5_000);
-    assert.equal(textContent(rootPromo.rerender()), "5s", "CornerPill reflects promoted saved thread live time");
+    const promoPill = rootPromo.rerender();
+    assert.equal(
+      visibleScreenTimeSlot(promoPill, 5_000).label,
+      "5s",
+      "CornerPill C-flip reflects promoted saved thread live time at +5s",
+    );
+    assert.ok(promoPill.props.title.includes("5s"));
     rootPromo.update({
       threadKey: "local:preallocated-id",
       environmentId: "local",
@@ -3476,7 +3567,13 @@ test("Codex R3 #1: pre-flush overlay props ahead of deferred URL pushState track
     // Now URL flushes to #/draft/B
     globalThis.window.history.pushState(null, "", "#/draft/B");
     advance(4_000);
-    assert.equal(textContent(root.rerender()), "4s", "CornerPill reflects bound Draft B live time");
+    const draftBPill = root.rerender();
+    assert.equal(
+      visibleScreenTimeSlot(draftBPill, 4_000).label,
+      "4s",
+      "CornerPill C-flip reflects bound Draft B live time at +4s",
+    );
+    assert.ok(draftBPill.props.title.includes("4s"));
 
     // Mid-draft model switch on bound Draft B
     root.update({
@@ -3609,6 +3706,7 @@ test("Codex R3 #2: same-thread overlay unmount/remount preserves awaitingHumanRe
       prefs: {
         trackingEnabled: true,
         showCornerPill: false,
+        inactivityPauseEnabled: false,
         retentionDays: 90,
         maxIdleCapMinutes: 15,
       },
@@ -3697,11 +3795,15 @@ test("Codex R3 #2: same-thread overlay unmount/remount preserves awaitingHumanRe
     const totalA = commits.filter((c) => c.key === "local/t-a").reduce((s, c) => s + c.durationMs, 0);
     assert.equal(totalA, 899_000, "898s + 1s remaining grace = 899s");
 
-    // Mounting a DIFFERENT thread clears awaitingHumanResume and tracks immediately
+    // Programmatically mounting a DIFFERENT thread without human input preserves awaitingHumanResume (0ms accrued);
+    // genuine human input (click/keydown -> noteActivity) immediately resumes tracking on the new thread.
     const owner3 = Symbol("o3");
     engine.setTarget(owner3, idB, "sonnet", w0 + 911_000, 911_000);
+    assert.equal(engine.getState().awaitingHumanResume, true);
+    assert.equal(engine.getLiveElapsedMs(912_000, "local/t-b"), 0);
+    engine.noteActivity(w0 + 912_000, 912_000);
     assert.equal(engine.getState().awaitingHumanResume, false);
-    engine.clearTarget(owner3, w0 + 914_000, 914_000);
+    engine.clearTarget(owner3, w0 + 915_000, 915_000);
     const totalB = commits.filter((c) => c.key === "local/t-b").reduce((s, c) => s + c.durationMs, 0);
     assert.equal(totalB, 3_000);
   }
@@ -5126,7 +5228,7 @@ test("Codex R6 #1: rejected or in-flight retention deletes stay in Clear History
 });
 
 test("Codex R6 #2: a draft overlay that unmounts before its replaceState promotion keeps idle age and awaitingHumanResume on the saved-thread remount", () => {
-  const capMs = Logic.DEFAULT_IDLE_CAP_MINUTES * 60_000;
+  const capMs = Logic.DEFAULT_INACTIVITY_PAUSE_MS;
   for (const unmountBeforeFlush of [false, true]) {
     for (const elapsed of [capMs - 1_000, capMs + 1_000]) {
       const label = `unmountBeforeFlush=${unmountBeforeFlush} elapsed=${elapsed}`;
@@ -5163,12 +5265,16 @@ test("Codex R6 #2: a draft overlay that unmounts before its replaceState promoti
     ],
   ];
   for (const [nextProps, destHash, destKey] of fresh) {
-    withOverlayHarness("#/draft/D", ({ advance, mountOverlay, threads }) => {
+    withOverlayHarness("#/draft/D", ({ advance, mountOverlay, keydown, threads }) => {
       const old = mountOverlay({ threadKey: "local:preallocated", environmentId: "local", model: "sonnet" });
       advance(capMs + 1_000);
       old.unmount();
+      // Programmatic navigation without human input stays idle-paused; user keydown resumes on the new thread.
       globalThis.window.history.pushState(null, "", destHash);
       const next = mountOverlay(nextProps);
+      advance(2_000);
+      assert.equal(threads()[destKey], undefined, `${destHash} must not accrue before human input`);
+      keydown();
       advance(4_000);
       globalThis.window.history.pushState(null, "", "#/settings");
       assert.equal(threads()["raw:draft:D"]?.ms, capMs, destHash);
@@ -7607,6 +7713,3830 @@ test("Codex R17 #1: Clear repairs index if an external replacement arrives while
   assert.deepEqual(disk.get(Storage.KEY_INDEX), { version: 1, days: [d1, d2] });
 });
 
+
+test("Inactivity auto-pause (engine): 1-min pause, same-visit continuity, long-cap visit split, exact boundaries, non-human guard & dynamic toggle", () => {
+  const commits = [];
+  const engine = Logic.createTrackerEngine({
+    initialFocused: true,
+    initialVisible: true,
+    maxIdleCapMinutes: 30,
+    inactivityPauseMs: Logic.DEFAULT_INACTIVITY_PAUSE_MS,
+    onCommit: (c) => commits.push(c),
+  });
+  const owner = Symbol("o-pause");
+  const idA = Logic.parseThreadIdentity({ threadKey: "local:t-pause", environmentId: "local" });
+  const w0 = 1_000_000_000;
+
+  // Start at 0s; user acts at 8s (verifying no 10s throttle loss!) and 20s
+  engine.setTarget(owner, idA, "claude-opus-4-6", w0, 0);
+  engine.noteActivity(w0 + 8_000, 8_000);
+  assert.equal(engine.getState().openSpan.lastActivityMono, 8_000);
+  engine.noteActivity(w0 + 20_000, 20_000);
+  assert.equal(engine.getState().openSpan.lastActivityMono, 20_000);
+
+  // At 79.999s (59.999s idle): still active, not paused
+  assert.equal(engine.isIdlePaused(79_999), false);
+  assert.equal(engine.getLiveElapsedMs(79_999, idA.key), 79_999);
+
+  // At 80.000s (exact 60s idle): isIdlePaused is true and live elapsed caps at 80s
+  assert.equal(engine.isIdlePaused(80_000), true);
+  assert.equal(engine.getLiveElapsedMs(200_000, idA.key), 80_000);
+
+  // At 200s (3m idle): user resumes via noteActivity -> commits [0, 80s] (1st visit), resumes same visit
+  engine.noteActivity(w0 + 200_000, 200_000);
+  assert.equal(commits.length, 1);
+  assert.equal(commits[0].durationMs, 80_000);
+  assert.equal(commits[0].reason, "inactivity_pause");
+  assert.equal(commits[0].isNewVisit, true);
+  assert.equal(engine.isIdlePaused(200_000), false);
+  assert.equal(engine.getState().openSpan.continuation, true);
+
+  // At exact 60.000s after resume (260s): human activity continues seamlessly without splitting
+  engine.noteActivity(w0 + 260_000, 260_000);
+  assert.equal(commits.length, 1);
+  assert.equal(engine.getState().openSpan.lastActivityMono, 260_000);
+
+  // At exact 60.000s later (320s): non-human setModel pauses and MUST NOT reopen
+  engine.setModel(owner, "gpt-5.4", w0 + 320_000, 320_000);
+  assert.equal(commits.length, 2);
+  assert.equal(commits[1].durationMs, 120_000);
+  assert.equal(commits[1].isNewVisit, false);
+  assert.equal(engine.getState().awaitingHumanResume, true);
+  assert.equal(engine.getState().openSpan, null);
+
+  // Duplicate focus / visible / flush / same-route while paused must NOT revive
+  engine.setFocused(true, w0 + 350_000, 350_000);
+  engine.setVisible(true, w0 + 360_000, 360_000);
+  engine.flush("manual", w0 + 370_000, 370_000);
+  assert.equal(engine.getState().openSpan, null);
+  assert.equal(engine.getState().awaitingHumanResume, true);
+
+  // Resume at 400s (< 30m cap from 260s) -> continues SAME visit!
+  engine.noteActivity(w0 + 400_000, 400_000);
+  assert.equal(engine.getState().openSpan.continuation, true);
+  assert.equal(engine.getState().openSpan.model, "gpt-5.4");
+
+  // Long idle exceeding maxIdleCapMinutes (30m = 1_800_000ms) -> commits [400s, 460s] and starts a NEW visit!
+  const tLong = 400_000 + 35 * 60_000;
+  engine.noteActivity(w0 + tLong, tLong);
+  assert.equal(commits.length, 3);
+  assert.equal(commits[2].durationMs, 60_000);
+  assert.equal(commits[2].reason, "inactivity_pause");
+  assert.equal(commits[2].isNewVisit, false);
+  assert.equal(engine.getState().openSpan.continuation, false, "Idle >= 30m cap starts a fresh visit");
+
+  // Disabling inactivityPauseMs AFTER already idle > 60s must close at 60s first (no retroactive un-pause)
+  engine.setInactivityPauseMs(0, w0 + tLong + 90_000, tLong + 90_000);
+  assert.equal(commits.length, 4);
+  assert.equal(commits[3].durationMs, 60_000);
+  assert.equal(commits[3].isNewVisit, true);
+  assert.equal(engine.getState().awaitingHumanResume, true);
+  assert.equal(engine.getState().openSpan, null);
+
+  // Resume with inactivityPauseMs === 0 -> now falls back to 30m maxIdleCapMinutes
+  engine.noteActivity(w0 + tLong + 100_000, tLong + 100_000);
+  engine.setFocused(false, w0 + tLong + 100_000 + 4 * 60_000, tLong + 100_000 + 4 * 60_000);
+  assert.equal(commits.length, 5);
+  assert.equal(commits[4].durationMs, 4 * 60_000);
+  assert.equal(commits[4].reason, "blur");
+
+  // noteActivity while unfocused must be ignored (does not clear suspended or open span)
+  engine.setSuspended(true, w0 + tLong + 600_000, tLong + 600_000);
+  engine.noteActivity(w0 + tLong + 605_000, tLong + 605_000);
+  assert.equal(engine.getState().suspended, true);
+  assert.equal(engine.getState().openSpan, null);
+});
+
+test("Inactivity auto-pause (end-to-end web.js): all 4 user actions resume, LLM auto-scroll/stationary hover/synthetic events excluded, 0 timers", async () => {
+  const m = JSON.parse(read("plugin.json"));
+  const bundle = m.entries.web.map(read).join("\n;\n");
+  const activateExtension = new Function("host", `"use strict";\n${bundle}\n`);
+
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origDateNow = Date.now;
+  const origPerfNow = performance.now;
+  const timerFns = ["setInterval", "setTimeout", "setImmediate", "requestAnimationFrame", "requestIdleCallback"];
+  const savedTimers = {};
+  for (const fnName of timerFns) {
+    savedTimers[fnName] = globalThis[fnName];
+    globalThis[fnName] = () => {
+      throw new Error(`Prohibited timer call: ${fnName}`);
+    };
+  }
+
+  let fakeWall = new Date(2026, 7, 20, 15, 0, 0, 0).getTime();
+  let fakeMono = 10_000;
+  Date.now = () => fakeWall;
+  performance.now = () => fakeMono;
+  const advance = (ms) => {
+    fakeWall += ms;
+    fakeMono += ms;
+  };
+
+  const winListeners = new Map();
+  const docListeners = new Map();
+  let docFocused = true;
+  let docVisible = true;
+
+  globalThis.window = {
+    location: { pathname: "/", hash: "#/local/t-inactivity" },
+    history: {
+      pushState(_s, _t, url) {
+        if (typeof url === "string") globalThis.window.location.hash = url;
+      },
+      replaceState(_s, _t, url) {
+        if (typeof url === "string") globalThis.window.location.hash = url;
+      },
+    },
+    addEventListener(evt, fn) {
+      if (!winListeners.has(evt)) winListeners.set(evt, new Set());
+      winListeners.get(evt).add(fn);
+    },
+    removeEventListener(evt, fn) {
+      winListeners.get(evt)?.delete(fn);
+    },
+    dispatch(evt, ev) {
+      for (const fn of Array.from(winListeners.get(evt) || [])) fn(ev);
+    },
+  };
+  globalThis.document = {
+    hasFocus: () => docFocused,
+    get visibilityState() {
+      return docVisible ? "visible" : "hidden";
+    },
+    addEventListener(evt, fn, opts) {
+      if (!docListeners.has(evt)) docListeners.set(evt, new Map());
+      docListeners.get(evt).set(fn, opts);
+    },
+    removeEventListener(evt, fn) {
+      docListeners.get(evt)?.delete(fn);
+    },
+    dispatch(evt, ev) {
+      for (const fn of Array.from(docListeners.get(evt)?.keys() || [])) fn(ev);
+    },
+  };
+
+  try {
+    const mini = createMiniReact();
+    // Simulate legacy stored prefs WITHOUT inactivityPauseEnabled -> must upgrade cleanly to enabled (true)!
+    const storage = createMockStorage({
+      prefs: {
+        trackingEnabled: true,
+        showCornerPill: true,
+        retentionDays: 90,
+        maxIdleCapMinutes: 30,
+      },
+    });
+    assert.equal(Storage.getPrefs(storage).inactivityPauseEnabled, true);
+
+    let Overlay = null;
+    let Settings = null;
+    const dispose = activateExtension({
+      React: mini.React,
+      h: mini.h,
+      storage,
+      useLang: () => "zh",
+      t: (zh) => zh,
+      register(slot, Comp) {
+        if (slot === "chat.overlay") Overlay = Comp;
+        return () => {};
+      },
+      settings(Comp) {
+        Settings = Comp;
+        return () => {};
+      },
+    });
+
+    // Strict check: NO raw scroll / scrollend listeners attached
+    assert.equal(docListeners.has("scroll"), false);
+    assert.equal(docListeners.has("scrollend"), false);
+
+    const todayKey = Logic.localDayKey(fakeWall);
+    const root = mini.createRoot();
+    root.mount(Overlay, {
+      threadKey: "local:t-inactivity",
+      environmentId: "local",
+      model: "claude-opus-4-6",
+      working: false,
+    });
+
+    // Establish initial cursor position via a trusted click at t = 15s (verify exact ms, no 10s throttle loss)
+    advance(15_000);
+    globalThis.document.dispatch("pointerdown", { isTrusted: true, clientX: 400, clientY: 300 });
+    storage.resetWriteCount();
+
+    // Simulate 5 minutes of LLM streaming with heavy auto-scrolling + stationary hover-recalc + jitter + synthetic events
+    for (let i = 1; i <= 100; i += 1) {
+      advance(3_000); // 100 * 3s = 300s (5 min)
+      // 1. Streaming re-render (changing tokens)
+      root.update({
+        threadKey: "local:t-inactivity",
+        environmentId: "local",
+        model: "claude-opus-4-6",
+        working: true,
+        context: { usedTokens: i * 500 },
+      });
+      // 2. Native DOM scroll/scrollend from LLM auto-scroll (not listened to)
+      globalThis.document.dispatch("scroll", { isTrusted: true });
+      globalThis.document.dispatch("scrollend", { isTrusted: true });
+      // 3. Chromium stationary hover-recalc pointermove (0px delta, same clientX/clientY, changing pageY!)
+      globalThis.document.dispatch("pointermove", {
+        isTrusted: true,
+        clientX: 400,
+        clientY: 300,
+        pageX: 400,
+        pageY: 300 + i * 120,
+        movementX: 0,
+        movementY: 0,
+      });
+      // 4. 1px optical mouse jitter around anchor (400, 300)
+      globalThis.document.dispatch("pointermove", {
+        isTrusted: true,
+        clientX: i % 2 === 0 ? 401 : 400,
+        clientY: 300,
+        movementX: i % 2 === 0 ? 1 : -1,
+        movementY: 0,
+      });
+      // 5. Zero-delta wheel event
+      globalThis.document.dispatch("wheel", { isTrusted: true, deltaX: 0, deltaY: 0, deltaZ: 0 });
+      // 6. Untrusted synthetic events for every category
+      globalThis.document.dispatch("pointermove", { isTrusted: false, clientX: 900, clientY: 900, movementX: 500, movementY: 600 });
+      globalThis.document.dispatch("pointerdown", { isTrusted: false, clientX: 900, clientY: 900 });
+      globalThis.document.dispatch("click", { isTrusted: false });
+      globalThis.document.dispatch("wheel", { isTrusted: false, deltaY: 120 });
+      globalThis.document.dispatch("keydown", { isTrusted: false, key: "PageDown" });
+      globalThis.document.dispatch("beforeinput", { isTrusted: false, data: "a" });
+      globalThis.document.dispatch("input", { isTrusted: false, data: "a" });
+      globalThis.document.dispatch("compositionend", { isTrusted: false, data: "中" });
+      globalThis.document.dispatch("paste", { isTrusted: false });
+      globalThis.document.dispatch("touchmove", { isTrusted: false });
+    }
+
+    // Zero writes during the entire 5-min LLM streaming & auto-scroll!
+    assert.equal(storage.writes.length, 0);
+
+    // CornerPill rendered while paused shows capped 1m (75s -> 1分钟) and is-paused state!
+    const pausedPill = root.rerender();
+    assert.ok(pausedPill.props.className.includes("is-paused"));
+    assert.equal(textContent(pausedPill), "1分钟");
+
+    // 1) Resume via real mouse movement (slow 1px + 1px = 2px cumulative displacement -> instant bypass of throttle!)
+    globalThis.document.dispatch("pointermove", { isTrusted: true, clientX: 401, clientY: 300, movementX: 1, movementY: 0 });
+    assert.equal(storage.writes.length, 0, "1px move alone stays paused");
+    globalThis.document.dispatch("pointermove", { isTrusted: true, clientX: 402, clientY: 300, movementX: 1, movementY: 0 });
+    // Resuming committed exact [0, 75s] = 75_000ms (15s active + 60s before pause), 1 visit!
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].ms, 75_000);
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].visits, 1);
+    assert.ok(root.getTree().props.className.includes("is-active"));
+
+    // 2) Wait 2m (paused again after 60s), then resume via manual wheel scroll (non-zero deltaY)
+    advance(120_000);
+    globalThis.document.dispatch("wheel", { isTrusted: true, deltaX: 0, deltaY: -120, clientX: 402, clientY: 300 });
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].ms, 135_000);
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].visits, 1);
+
+    // 3) Wait 2m (paused again), then resume via Chinese IME compositionend + composer input (no keydown)
+    advance(120_000);
+    globalThis.document.dispatch("compositionend", { isTrusted: true, data: "你好" });
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].ms, 195_000);
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].visits, 1);
+
+    // 4) Wait 2m (paused again), then resume via right-click paste in composer (no keydown)
+    advance(120_000);
+    globalThis.document.dispatch("paste", { isTrusted: true });
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].ms, 255_000);
+
+    // 5) Wait 2m (paused again), then resume via trusted click
+    advance(120_000);
+    globalThis.document.dispatch("click", { isTrusted: true, clientX: 500, clientY: 320 });
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].ms, 315_000);
+
+    // 6) Wait 2m (paused again), then resume via touchmove scroll
+    advance(120_000);
+    globalThis.document.dispatch("touchmove", { isTrusted: true });
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].ms, 375_000);
+
+    // 6b) Wait 2m (paused again), then resume via trusted drop (e.g., dragging file/text into composer)
+    advance(120_000);
+    globalThis.document.dispatch("drop", { isTrusted: false });
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].ms, 375_000);
+    globalThis.document.dispatch("drop", { isTrusted: true });
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].ms, 435_000);
+
+    // 7) Blur -> unfocused pointermove at (100,100) -> Cmd+Tab focus -> stationary hover-recalc at (600,600) must NOT count as movement
+    advance(10_000);
+    docFocused = false;
+    globalThis.window.dispatch("blur");
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].ms, 445_000);
+    globalThis.document.dispatch("pointermove", { isTrusted: true, clientX: 100, clientY: 100, movementX: 50, movementY: 50 });
+    docFocused = true;
+    globalThis.window.dispatch("focus");
+    advance(90_000);
+    // Stationary hover-recalc at (600, 600) with movementX=0, movementY=0 must NOT falsely think cursor moved from (100, 100)!
+    globalThis.document.dispatch("pointermove", { isTrusted: true, clientX: 600, clientY: 600, movementX: 0, movementY: 0 });
+    advance(90_000);
+    docFocused = false;
+    globalThis.window.dispatch("blur");
+    // Only 60s (NOT 180s!) credited from that focus window!
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].ms, 505_000);
+
+    // 8) Toggle "无操作 1 分钟自动暂停" OFF in Settings UI -> falls back to 30m maxIdleCapMinutes!
+    docFocused = true;
+    globalThis.window.dispatch("focus");
+    globalThis.window.history.pushState(null, "", "#/settings/extensions");
+    const mockUi = {
+      Section: ({ title, children }) => mini.h("section", { "data-section": title }, children),
+      Row: ({ title, control }) => mini.h("div", { "data-row": title }, control),
+      Switch: (props) =>
+        mini.h("button", {
+          "data-switch": props["aria-label"],
+          checked: props.checked,
+          onClick: () => props.onCheckedChange(!props.checked),
+        }),
+      Button: (props) => mini.h("button", { onClick: props.onClick }, props.children),
+      Badge: (props) => mini.h("span", null, props.children),
+      Select: (props) => mini.h("div", null, props.children),
+      SelectTrigger: (props) => mini.h("button", null, props.children),
+      SelectValue: (props) => mini.h("span", null, props.children),
+      SelectPopup: (props) => mini.h("div", null, props.children),
+      SelectItem: (props) => mini.h("div", null, props.children),
+    };
+    const settingsRoot = mini.createRoot();
+    settingsRoot.mount(Settings, { ui: mockUi });
+    const pauseSwitch = findNodes(
+      settingsRoot.getTree(),
+      (n) => n.props?.["data-switch"] === "无操作 1 分钟自动暂停",
+    )[0];
+    assert.ok(pauseSwitch, "Inactivity pause switch rendered in Settings");
+    assert.equal(pauseSwitch.props.checked, true);
+    await pauseSwitch.props.onClick();
+    assert.equal(Storage.getPrefs(storage).inactivityPauseEnabled, false);
+    settingsRoot.unmount();
+
+    // Return to thread: 5 minutes hands-free reading is now NOT paused at 1 minute!
+    globalThis.window.history.pushState(null, "", "#/local/t-inactivity");
+    advance(5 * 60_000);
+    docFocused = false;
+    globalThis.window.dispatch("blur");
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-inactivity"].ms, 505_000 + 5 * 60_000);
+
+    root.unmount();
+    dispose();
+    for (const [evt, set] of winListeners.entries()) {
+      assert.equal(set.size, 0, `Leaked window listener for ${evt}`);
+    }
+    for (const [evt, map] of docListeners.entries()) {
+      assert.equal(map.size, 0, `Leaked document listener for ${evt}`);
+    }
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    Date.now = origDateNow;
+    performance.now = origPerfNow;
+    for (const fnName of timerFns) {
+      globalThis[fnName] = savedTimers[fnName];
+    }
+  }
+});
+
+
+test("Inactivity auto-pause regressions: keyboard/<label> clicks & touch never corrupt mouse anchor, zero-movement pointermove ignored, CornerPill syncs on focus/visibility resume, and tightening is continuous across 5-min checkpoint", () => {
+  // 1. Engine tightening continuity across 5-min checkpoint boundary (299s vs 300s)
+  for (const idleSec of [299, 300]) {
+    const commits = [];
+    const engine = Logic.createTrackerEngine({
+      initialFocused: true,
+      initialVisible: true,
+      maxIdleCapMinutes: 30,
+      inactivityPauseMs: 0,
+      onCommit: (c) => commits.push(c),
+    });
+    const owner = Symbol("cont");
+    const id = { key: "local/cont", openable: true };
+    const w0 = 2_000_000_000;
+    engine.setTarget(owner, id, "opus", w0, 0);
+    engine.setInactivityPauseMs(60_000, w0 + idleSec * 1000, idleSec * 1000);
+    const total = commits.reduce((s, c) => s + c.durationMs, 0);
+    assert.equal(total, idleSec * 1000, `Expected continuous ${idleSec}s on tightening`);
+    assert.equal(engine.getState().awaitingHumanResume, true);
+    assert.equal(engine.getState().openSpan, null);
+  }
+
+  // 2. End-to-end web.js regressions for P1 (anchor isolation & deltaSq===0) and P2 (CornerPill focus/visibility resume)
+  const m = JSON.parse(read("plugin.json"));
+  const bundle = m.entries.web.map(read).join("\n;\n");
+  const activateExtension = new Function("host", `"use strict";\n${bundle}\n`);
+
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origDateNow = Date.now;
+  const origPerfNow = performance.now;
+
+  let fakeWall = new Date(2026, 8, 22, 11, 0, 0, 0).getTime();
+  let fakeMono = 5_000;
+  Date.now = () => fakeWall;
+  performance.now = () => fakeMono;
+  const advance = (ms) => {
+    fakeWall += ms;
+    fakeMono += ms;
+  };
+
+  const winListeners = new Map();
+  const docListeners = new Map();
+  let docFocused = true;
+  let docVisible = true;
+  globalThis.window = {
+    location: { pathname: "/", hash: "#/local/t-reg" },
+    addEventListener(evt, fn) {
+      if (!winListeners.has(evt)) winListeners.set(evt, new Set());
+      winListeners.get(evt).add(fn);
+    },
+    removeEventListener(evt, fn) {
+      winListeners.get(evt)?.delete(fn);
+    },
+    dispatch(evt, ev) {
+      for (const fn of Array.from(winListeners.get(evt) || [])) fn(ev);
+    },
+  };
+  globalThis.document = {
+    hasFocus: () => docFocused,
+    get visibilityState() {
+      return docVisible ? "visible" : "hidden";
+    },
+    addEventListener(evt, fn, opts) {
+      if (!docListeners.has(evt)) docListeners.set(evt, new Map());
+      docListeners.get(evt).set(fn, opts);
+    },
+    removeEventListener(evt, fn) {
+      docListeners.get(evt)?.delete(fn);
+    },
+    dispatch(evt, ev) {
+      for (const fn of Array.from(docListeners.get(evt)?.keys() || [])) fn(ev);
+    },
+  };
+
+  try {
+    const mini = createMiniReact();
+    const storage = createMockStorage({
+      prefs: {
+        trackingEnabled: true,
+        showCornerPill: true,
+        inactivityPauseEnabled: true,
+        retentionDays: 90,
+        maxIdleCapMinutes: 30,
+      },
+    });
+    let Overlay = null;
+    const dispose = activateExtension({
+      React: mini.React,
+      h: mini.h,
+      storage,
+      useLang: () => "zh",
+      t: (zh) => zh,
+      register(slot, Comp) {
+        if (slot === "chat.overlay") Overlay = Comp;
+        return () => {};
+      },
+      settings: () => () => {},
+    });
+
+    const todayKey = Logic.localDayKey(fakeWall);
+    const root = mini.createRoot();
+    root.mount(Overlay, {
+      threadKey: "local:t-reg",
+      environmentId: "local",
+      model: "opus",
+    });
+
+    // 2a. Keyboard Enter click (detail:0, pointerId:-1, pointerType:"", clientX:0, clientY:0) must NOT clobber mouse anchor (640, 420)
+    advance(5_000);
+    globalThis.document.dispatch("pointerdown", {
+      isTrusted: true,
+      pointerType: "mouse",
+      pointerId: 1,
+      detail: 1,
+      clientX: 640,
+      clientY: 420,
+    });
+    advance(10_000); // t=15s
+    globalThis.document.dispatch("keydown", { isTrusted: true, key: "Enter" });
+    globalThis.document.dispatch("click", {
+      isTrusted: true,
+      pointerType: "",
+      pointerId: -1,
+      detail: 0,
+      clientX: 0,
+      clientY: 0,
+    });
+    advance(90_000); // t=105s (paused at 75s)
+    // Stationary hover-recalc at (640, 420), 1px optical jitter at (641, 420), and zoom-shifted zero-movement pointermove at (645, 420)
+    globalThis.document.dispatch("pointermove", {
+      isTrusted: true,
+      pointerType: "mouse",
+      pointerId: 1,
+      clientX: 640,
+      clientY: 420,
+      movementX: 0,
+      movementY: 0,
+    });
+    globalThis.document.dispatch("pointermove", {
+      isTrusted: true,
+      pointerType: "mouse",
+      pointerId: 1,
+      clientX: 641,
+      clientY: 420,
+      movementX: 1,
+      movementY: 0,
+    });
+    globalThis.document.dispatch("pointermove", {
+      isTrusted: true,
+      pointerType: "mouse",
+      pointerId: 1,
+      clientX: 645,
+      clientY: 420,
+      movementX: 0,
+      movementY: 0,
+    });
+    advance(90_000); // t=195s
+    docFocused = false;
+    globalThis.window.dispatch("blur");
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-reg"].ms, 75_000);
+
+    // 2b. Touch pointerdown at (100, 700) must NOT clobber mouse anchor or let stationary mouse hover-recalc resume
+    docFocused = true;
+    globalThis.window.dispatch("focus");
+    advance(10_000);
+    globalThis.document.dispatch("pointerdown", {
+      isTrusted: true,
+      pointerType: "touch",
+      pointerId: 2,
+      detail: 0,
+      clientX: 100,
+      clientY: 700,
+    });
+    advance(90_000);
+    globalThis.document.dispatch("pointermove", {
+      isTrusted: true,
+      pointerType: "mouse",
+      pointerId: 1,
+      clientX: 600,
+      clientY: 400,
+      movementX: 0,
+      movementY: 0,
+    });
+    advance(90_000);
+    docFocused = false;
+    globalThis.window.dispatch("blur");
+    assert.equal(Storage.getDayBucket(storage, todayKey).threads["local/t-reg"].ms, 145_000);
+
+    // 2c. CornerPill flips out of is-paused immediately on blur->focus and hidden->visible after a model-committed pause
+    docFocused = true;
+    globalThis.window.dispatch("focus");
+    advance(90_000);
+    // Model change commits [0, 60s] and sets openSpan: null, awaitingHumanResume: true -> CornerPill shows is-paused
+    root.update({
+      threadKey: "local:t-reg",
+      environmentId: "local",
+      model: "sonnet",
+    });
+    assert.ok(root.getTree().props.className.includes("is-paused"));
+
+    // Cmd+Tab away and back (no commit on either edge) -> CornerPill must immediately flip back to is-active!
+    docFocused = false;
+    globalThis.window.dispatch("blur");
+    docFocused = true;
+    globalThis.window.dispatch("focus");
+    assert.ok(root.getTree().props.className.includes("is-active"));
+
+    // Same for hidden -> visible after model-committed pause
+    advance(90_000);
+    root.update({
+      threadKey: "local:t-reg",
+      environmentId: "local",
+      model: "gpt-5.4",
+    });
+    assert.ok(root.getTree().props.className.includes("is-paused"));
+    docVisible = false;
+    globalThis.document.dispatch("visibilitychange");
+    docVisible = true;
+    globalThis.document.dispatch("visibilitychange");
+    assert.ok(root.getTree().props.className.includes("is-active"));
+
+    root.unmount();
+    dispose();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    Date.now = origDateNow;
+    performance.now = origPerfNow;
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// Per-Harness Prompt Cache Timer (C-Flip Zero-JS-Timer Architecture)
+// ---------------------------------------------------------------------------
+
+test("cache family classification and TTL policy resolution cover major vendors, gateways, overrides, and upstream fields", () => {
+  // Anthropic Claude family + per-generation min cacheable token thresholds
+  const opus55 = Logic.classifyCacheFamily("claudeAgent", "claude-opus-5-5", "claudeAgent");
+  assert.equal(opus55.family, "anthropic");
+  assert.equal(opus55.mode, "countdown");
+  assert.equal(opus55.ttlMs, 5 * 60_000);
+  assert.equal(opus55.minCacheTokens, 512);
+  assert.equal(opus55.basis, "assumed");
+  assert.equal(opus55.claudeHint, true);
+
+  assert.equal(Logic.classifyCacheFamily("claudeAgent", "claude-opus-4-6").minCacheTokens, 4096);
+  assert.equal(Logic.classifyCacheFamily("claudeAgent", "claude-haiku-4-5").minCacheTokens, 4096);
+  assert.equal(Logic.classifyCacheFamily("claudeAgent", "claude-sonnet-4-6").minCacheTokens, 1024);
+  assert.equal(Logic.classifyCacheFamily("antigravity", "ag-claude/claude-opus-5-5", "antigravity").family, "anthropic");
+  assert.equal(Logic.classifyCacheFamily("claudeAgent", "claude-fable-5").minCacheTokens, 512);
+
+  // OpenAI GPT >= 5.6 (30m documented) vs older/o-series (5m assumed)
+  const gpt56 = Logic.classifyCacheFamily("codex", "gpt-5.6", "codex");
+  assert.equal(gpt56.family, "openai_recent");
+  assert.equal(gpt56.ttlMs, 30 * 60_000);
+  assert.equal(gpt56.basis, "documented");
+  assert.equal(Logic.classifyCacheFamily("codex", "gpt-6.2-sol", "codex").ttlMs, 30 * 60_000);
+  assert.equal(Logic.classifyCacheFamily("claudeAgent", "codex/gpt-5.6", "claudeAgent_magpie").family, "openai_recent");
+
+  const gpt54 = Logic.classifyCacheFamily("codex", "gpt-5.4", "codex");
+  assert.equal(gpt54.family, "openai_legacy");
+  assert.equal(gpt54.ttlMs, 5 * 60_000);
+  assert.equal(Logic.classifyCacheFamily("codex", "o4-mini", "codex").family, "openai_legacy");
+
+  // Best-effort vendors (Gemini implicit, DeepSeek, Grok)
+  assert.equal(Logic.classifyCacheFamily("antigravity", "gemini-3-pro", "antigravity").mode, "best_effort");
+  assert.equal(Logic.classifyCacheFamily("opencode", "workbuddy/gemini-2.5-flash", "opencode").family, "gemini");
+  assert.equal(Logic.classifyCacheFamily("opencode", "deepseek-r1", "opencode").mode, "best_effort");
+  assert.equal(Logic.classifyCacheFamily("opencode", "grok-4", "opencode").mode, "best_effort");
+
+  // Multi-model gateway with unrecognized custom model must NOT falsely inherit claudeAgent 5m
+  const unknownGateway = Logic.classifyCacheFamily("claudeAgent", "qwen-3-coder", "claudeAgent_magpie");
+  assert.equal(unknownGateway.family, "unknown");
+  assert.equal(unknownGateway.mode, "off");
+
+  // Instance override isolation: claudeAgent=60 MUST NOT bleed into claudeAgent_magpie!
+  const overrides = { claudeAgent: 60 };
+  const directClaude = Logic.resolveCachePolicy({
+    driver: "claudeAgent",
+    providerInstanceId: "claudeAgent",
+    model: "claude-opus-5-5",
+    overrides,
+  });
+  assert.equal(directClaude.ttlMs, 60 * 60_000);
+  assert.equal(directClaude.basis, "override");
+
+  const magpieGpt = Logic.resolveCachePolicy({
+    driver: "claudeAgent",
+    providerInstanceId: "claudeAgent_magpie",
+    model: "codex/gpt-5.6",
+    overrides,
+  });
+  assert.equal(magpieGpt.ttlMs, 30 * 60_000);
+  assert.equal(magpieGpt.basis, "documented");
+
+  // Lookup priority: explicit "off" > upstream reported > override > family default
+  const mutedEvenWithUpstream = Logic.resolveCachePolicy({
+    driver: "claudeAgent",
+    providerInstanceId: "claudeAgent",
+    model: "claude-opus-5-5",
+    overrides: { claudeAgent: "off" },
+    upstreamTtlMs: 3600_000,
+  });
+  assert.equal(mutedEvenWithUpstream.mode, "off");
+
+  const upstreamReported = Logic.resolveCachePolicy({
+    driver: "claudeAgent",
+    providerInstanceId: "claudeAgent",
+    model: "claude-opus-5-5",
+    overrides: {},
+    upstreamTtlMs: 3600_000,
+  });
+  assert.equal(upstreamReported.ttlMs, 3600_000);
+  assert.equal(upstreamReported.basis, "reported");
+});
+
+test("buildCacheSchedule obeys <=16 slots, monotonic delays, exact handoffs, soon thresholds, and zero animations when expired", () => {
+  const now = Date.UTC(2026, 5, 15, 10, 0, 0);
+
+  function verifyScheduleInvariants(sched, desc) {
+    assert.ok(sched.slots.length >= 1, `${desc}: must have >=1 slot`);
+    assert.ok(
+      sched.slots.length <= Logic.MAX_CACHE_SCHEDULE_SLOTS,
+      `${desc}: slots ${sched.slots.length} exceeded max ${Logic.MAX_CACHE_SCHEDULE_SLOTS}`,
+    );
+    assert.equal(sched.slots[0].active, true, `${desc}: slot 0 must be active`);
+    assert.equal(sched.slots[0].delayOnMs, 0, `${desc}: slot 0 delayOnMs must be 0`);
+    assert.equal(sched.pendingFlips, sched.slots.length - 1, `${desc}: pendingFlips mismatch`);
+    for (let i = 0; i < sched.slots.length; i += 1) {
+      const s = sched.slots[i];
+      if (i > 0) {
+        assert.equal(s.active, false);
+        assert.ok(s.delayOnMs > sched.slots[i - 1].delayOnMs, `${desc}: delays must strictly increase`);
+      }
+      if (i < sched.slots.length - 1) {
+        assert.equal(s.delayOffMs, sched.slots[i + 1].delayOnMs, `${desc}: exact handoff required`);
+      } else {
+        assert.equal(s.delayOffMs, null, `${desc}: final slot must not turn off`);
+      }
+    }
+  }
+
+  // 5m TTL at 4m50s remaining: 5m -> 4m -> 3m -> 2m -> <1m (soon) -> expired (6 slots)
+  const s5 = Logic.buildCacheSchedule({
+    mode: "countdown",
+    anchorAt: now - 10_000,
+    ttlMs: 5 * 60_000,
+    now,
+    lang: "zh",
+  });
+  verifyScheduleInvariants(s5, "5m countdown");
+  assert.equal(s5.slots.length, 6);
+  assert.equal(s5.slots[0].label, "缓存剩 5 分");
+  assert.equal(s5.slots[0].tone, "warm");
+  assert.equal(s5.slots[0].delayOffMs, 50_000);
+  assert.equal(s5.slots[4].label, "缓存剩 <1 分");
+  assert.equal(s5.slots[4].tone, "soon");
+  assert.equal(s5.slots[5].label, "缓存已过期");
+  assert.equal(s5.slots[5].tone, "expired");
+  assert.equal(s5.slots[5].dot, "hollow");
+
+  // 30m TTL: 20% soon threshold = 6m; coarse buckets use conservative floor+ labels
+  const s30 = Logic.buildCacheSchedule({
+    mode: "countdown",
+    anchorAt: now - 5_000,
+    ttlMs: 30 * 60_000,
+    now,
+    lang: "en",
+  });
+  verifyScheduleInvariants(s30, "30m countdown");
+  assert.equal(s30.slots[0].label, "cache 25m+ left", "coarse bucket must label by conservative floor+");
+  const soon30 = s30.slots.find((sl) => sl.tone === "soon");
+  assert.equal(soon30.label, "cache 6m left");
+
+  // 60m TTL: strictly <= 16 slots, 20% capped at 10m, coarse buckets floor+
+  const s60 = Logic.buildCacheSchedule({
+    mode: "countdown",
+    anchorAt: now - 5_000,
+    ttlMs: 60 * 60_000,
+    now,
+    lang: "zh",
+  });
+  verifyScheduleInvariants(s60, "60m countdown");
+  assert.ok(s60.slots.length <= 16);
+  assert.equal(s60.slots[0].label, "缓存剩 50+ 分");
+  assert.equal(s60.slots.find((sl) => sl.tone === "soon").label, "缓存剩 8+ 分");
+
+  // 24h TTL: absolute clock time label + exact 1-minute final 10m tail (12 slots <= 16)
+  const s24h = Logic.buildCacheSchedule({
+    mode: "countdown",
+    anchorAt: now,
+    ttlMs: 24 * 3600_000,
+    now,
+    lang: "zh",
+  });
+  verifyScheduleInvariants(s24h, "24h countdown");
+  assert.ok(s24h.slots[0].label.startsWith("缓存至 "));
+  assert.equal(s24h.slots.length, 12);
+  assert.equal(s24h.slots[1].label, "缓存剩 10 分");
+  assert.equal(s24h.slots[2].label, "缓存剩 9 分");
+  assert.equal(s24h.slots[10].label, "缓存剩 <1 分");
+  assert.equal(s24h.slots[11].label, "缓存已过期");
+
+  // Best-effort awaiting prefix preserved even at >= 60m and >= 8h
+  const sBeLong = Logic.buildCacheSchedule({
+    mode: "best_effort",
+    displayAnchorAt: now - 130 * 60_000,
+    awaiting: "approval",
+    now,
+    lang: "zh",
+  });
+  verifyScheduleInvariants(sBeLong, "best_effort long awaiting");
+  assert.equal(sBeLong.slots[0].label, "待批准 2 小时 · 尽力缓存");
+  assert.equal(sBeLong.slots[sBeLong.slots.length - 1].label, "待批准 8+ 小时 · 尽力缓存");
+
+  // Already expired: 1 static slot, 0 pending flips
+  const sExp = Logic.buildCacheSchedule({
+    mode: "countdown",
+    anchorAt: now - 6 * 60_000,
+    ttlMs: 5 * 60_000,
+    awaiting: "approval",
+    now,
+    lang: "zh",
+  });
+  verifyScheduleInvariants(sExp, "expired awaiting");
+  assert.equal(sExp.slots.length, 1);
+  assert.equal(sExp.pendingFlips, 0);
+  assert.equal(sExp.slots[0].label, "待批准 · 缓存已过期");
+
+  // Best-effort count-up (Gemini/DeepSeek/Grok)
+  const sBe = Logic.buildCacheSchedule({
+    mode: "best_effort",
+    displayAnchorAt: now - 12 * 60_000,
+    now,
+    lang: "zh",
+  });
+  verifyScheduleInvariants(sBe, "best_effort");
+  assert.equal(sBe.slots[0].label, "已停 10 分 · 尽力缓存");
+  assert.equal(sBe.slots[0].dot, "dashed");
+  assert.equal(sBe.slots[1].label, "已停 15 分 · 尽力缓存");
+  assert.equal(sBe.slots[1].delayOnMs, 3 * 60_000);
+});
+
+test("evaluateCacheState enforces priority rules, awaiting>working, compaction invalidation, model switch, conservative margin, and clock skew pinning", () => {
+  const t0 = Date.UTC(2026, 5, 15, 14, 30, 0);
+  const baseCtx = {
+    usedTokens: 128_000,
+    inputTokens: 120_000,
+    cachedInputTokens: 110_000,
+    outputTokens: 8_000,
+    updatedAt: new Date(t0 - 15_000).toISOString(),
+  };
+
+  // Working (no awaiting) -> hidden
+  assert.equal(
+    Logic.evaluateCacheState({
+      enabled: true,
+      driver: "claudeAgent",
+      providerInstanceId: "claudeAgent",
+      model: "claude-opus-5-5",
+      working: true,
+      awaiting: null,
+      context: baseCtx,
+      now: t0,
+    }).visible,
+    false,
+  );
+
+  // awaiting takes priority over working -> visible!
+  // Without observedTurnStartAt/observedRequestStartAt/upstream expiry, completion-only updatedAt
+  // surfaces honest uncertain_countdown instead of fabricating updatedAt - 60s as warm.
+  const awaitingState = Logic.evaluateCacheState({
+    enabled: true,
+    driver: "claudeAgent",
+    providerInstanceId: "claudeAgent",
+    model: "claude-opus-5-5",
+    working: true,
+    awaiting: "approval",
+    context: baseCtx,
+    now: t0,
+    lang: "zh",
+  });
+  assert.equal(awaitingState.visible, true);
+  assert.equal(awaitingState.kind, "uncertain_countdown");
+  assert.equal(awaitingState.tone, "uncertain");
+  assert.equal(awaitingState.anchorConfidence, "unknown_start");
+  assert.equal(awaitingState.appliedMarginMs, 0);
+  assert.equal(awaitingState.anchorAt, t0 - 15_000);
+  assert.equal(awaitingState.label, "待批准 · ≤5 分?");
+
+  // With observedTurnStartAt (live watched turn), awaiting shows exact warm countdown!
+  const awaitingExact = Logic.evaluateCacheState({
+    enabled: true,
+    driver: "claudeAgent",
+    providerInstanceId: "claudeAgent",
+    model: "claude-opus-5-5",
+    working: true,
+    awaiting: "approval",
+    context: baseCtx,
+    observedTurnStartAt: t0 - 25_000,
+    now: t0,
+    lang: "zh",
+  });
+  assert.equal(awaitingExact.visible, true);
+  assert.equal(awaitingExact.kind, "countdown");
+  assert.equal(awaitingExact.tone, "warm");
+  assert.ok(awaitingExact.label.startsWith("待批准 · 剩 "));
+
+  // Observed fast turn (<60s) tightens anchor to exact observedTurnStartAt (no false 1-min penalty)
+  const fastTurn = Logic.evaluateCacheState({
+    enabled: true,
+    driver: "claudeAgent",
+    providerInstanceId: "claudeAgent",
+    model: "claude-opus-5-5",
+    working: false,
+    context: baseCtx,
+    observedTurnStartAt: t0 - 25_000,
+    now: t0,
+    lang: "zh",
+  });
+  assert.equal(fastTurn.anchorAt, t0 - 25_000);
+  assert.equal(fastTurn.appliedMarginMs, 10_000);
+
+  // Upstream promptCacheExpiresAt + promptCacheTtlMs uses exact values with 0 margin
+  const upstreamState = Logic.evaluateCacheState({
+    enabled: true,
+    driver: "claudeAgent",
+    providerInstanceId: "claudeAgent",
+    model: "claude-opus-5-5",
+    working: false,
+    context: {
+      ...baseCtx,
+      promptCacheTtlMs: 3600_000,
+      promptCacheExpiresAt: new Date(t0 + 3500_000).toISOString(),
+    },
+    now: t0,
+  });
+  assert.equal(upstreamState.anchorSource, "upstream");
+  assert.equal(upstreamState.appliedMarginMs, 0);
+  assert.equal(upstreamState.ttlMs, 3600_000);
+  assert.equal(upstreamState.expiresAt, t0 + 3500_000);
+
+  // Post-compaction synthetic context (T3 mC() shape with totalProcessedTokens > 0) -> hidden
+  assert.equal(
+    Logic.evaluateCacheState({
+      enabled: true,
+      driver: "claudeAgent",
+      providerInstanceId: "claudeAgent",
+      model: "claude-opus-5-5",
+      working: false,
+      context: {
+        usedTokens: 42_000,
+        totalProcessedTokens: 180_000,
+        inputTokens: null,
+        cachedInputTokens: null,
+        outputTokens: null,
+        compactsAutomatically: true,
+        updatedAt: new Date(t0 - 10_000).toISOString(),
+      },
+      now: t0,
+    }).reason,
+    "compacting",
+  );
+
+  // Cursor live hC() context (no token breakdown, totalProcessedTokens: null, compactsAutomatically: true) -> NOT hidden!
+  const cursorLive = Logic.evaluateCacheState({
+    enabled: true,
+    driver: "cursor",
+    providerInstanceId: "cursor",
+    model: "gpt-5.6",
+    working: false,
+    context: {
+      usedTokens: 42_000,
+      totalProcessedTokens: null,
+      inputTokens: null,
+      cachedInputTokens: null,
+      outputTokens: null,
+      compactsAutomatically: true,
+      updatedAt: new Date(t0 - 10_000).toISOString(),
+    },
+    now: t0,
+    lang: "en",
+  });
+  assert.equal(cursorLive.visible, true, "Cursor live context without token breakdown must not be hidden as compacting");
+  assert.equal(cursorLive.ttlMs, 30 * 60_000);
+
+  // Cross-harness switch while idle (providerInstanceId changed to codex, model unchanged):
+  // MUST resolve policy using lastRunProviderInstanceId (ignoring codex:1440 / codex:"off") AND show harness switched!
+  const harnessSwitched = Logic.evaluateCacheState({
+    enabled: true,
+    driver: "codex",
+    providerInstanceId: "codex",
+    model: "claude-opus-5-5",
+    lastRunModel: "claude-opus-5-5",
+    lastRunProviderInstanceId: "claudeAgent",
+    lastRunDriver: "claudeAgent",
+    overrides: { codex: "off" },
+    working: false,
+    context: baseCtx,
+    now: t0,
+    lang: "zh",
+  });
+  assert.equal(harnessSwitched.visible, true, "codex:'off' must not hide active Claude thread warning");
+  assert.equal(harnessSwitched.kind, "model_switched");
+  assert.equal(harnessSwitched.switchType, "harness");
+  assert.equal(harnessSwitched.label, "换工具 · 将全量重读");
+
+  // Long >60s stream (120s): message_start inputTokens timestamp anchors accurately at T0, not end - 60s!
+  const streamStart = t0 - 120_000;
+  let streamObs = Logic.deriveThreadCacheObservation(
+    null,
+    { working: false, awaiting: null, compacting: false, model: "claude-opus-5-5", providerInstanceId: "claudeAgent", driver: "claudeAgent", context: null },
+    streamStart - 1000,
+  );
+  streamObs = Logic.deriveThreadCacheObservation(
+    streamObs,
+    { working: true, awaiting: null, compacting: false, model: "claude-opus-5-5", providerInstanceId: "claudeAgent", driver: "claudeAgent", context: null },
+    streamStart,
+  );
+  // message_start arrives at streamStart with inputTokens=120_000, outputTokens=0
+  streamObs = Logic.deriveThreadCacheObservation(
+    streamObs,
+    {
+      working: true,
+      awaiting: null,
+      compacting: false,
+      model: "claude-opus-5-5",
+      providerInstanceId: "claudeAgent",
+      driver: "claudeAgent",
+      context: { usedTokens: 120_000, inputTokens: 120_000, cachedInputTokens: 110_000, outputTokens: 0, updatedAt: new Date(streamStart).toISOString() },
+    },
+    streamStart + 100,
+  );
+  // 120s later stream finishes with same inputTokens=120_000, outputTokens=4_000
+  const endCtx = {
+    usedTokens: 124_000,
+    inputTokens: 120_000,
+    cachedInputTokens: 110_000,
+    outputTokens: 4_000,
+    updatedAt: new Date(t0).toISOString(),
+  };
+  streamObs = Logic.deriveThreadCacheObservation(
+    streamObs,
+    { working: false, awaiting: null, compacting: false, model: "claude-opus-5-5", providerInstanceId: "claudeAgent", driver: "claudeAgent", context: endCtx },
+    t0,
+  );
+  assert.equal(streamObs.lastRequestStartAt, streamStart);
+  const longStreamState = Logic.evaluateCacheState({
+    enabled: true,
+    driver: "claudeAgent",
+    providerInstanceId: "claudeAgent",
+    model: "claude-opus-5-5",
+    lastRunModel: streamObs.lastRunModel,
+    lastRunProviderInstanceId: streamObs.lastRunProviderInstanceId,
+    lastRunDriver: streamObs.lastRunDriver,
+    working: false,
+    context: endCtx,
+    observedTurnStartAt: streamObs.turnStartAt,
+    observedRequestStartAt: streamObs.lastRequestStartAt,
+    now: t0,
+    lang: "zh",
+  });
+  assert.equal(longStreamState.anchorSource, "request_start");
+  assert.equal(longStreamState.anchorAt, streamStart, "120s stream must anchor on message_start, not end - 60s");
+  assert.equal(longStreamState.label, "缓存剩 3 分");
+
+  // Below min cacheable prompt input tokens -> hidden (even when outputTokens pushes usedTokens over threshold!)
+  assert.equal(
+    Logic.evaluateCacheState({
+      enabled: true,
+      driver: "claudeAgent",
+      providerInstanceId: "claudeAgent",
+      model: "claude-opus-4-6",
+      working: false,
+      context: { ...baseCtx, usedTokens: 1500, inputTokens: 1200, outputTokens: 300 }, // Opus 4.6 requires 4096
+      now: t0,
+    }).reason,
+    "below_min_tokens",
+  );
+  assert.equal(
+    Logic.evaluateCacheState({
+      enabled: true,
+      driver: "claudeAgent",
+      providerInstanceId: "claudeAgent",
+      model: "claude-opus-4-6",
+      working: false,
+      context: { ...baseCtx, usedTokens: 5500, inputTokens: 500, outputTokens: 5000 },
+      now: t0,
+    }).reason,
+    "below_min_tokens",
+  );
+
+  // Model switched while idle -> explicit full re-read warning
+  const switched = Logic.evaluateCacheState({
+    enabled: true,
+    driver: "claudeAgent",
+    providerInstanceId: "claudeAgent",
+    model: "gpt-5.6",
+    lastRunModel: "claude-opus-5-5",
+    working: false,
+    context: baseCtx,
+    now: t0,
+    lang: "zh",
+  });
+  assert.equal(switched.visible, true);
+  assert.equal(switched.kind, "model_switched");
+  assert.equal(switched.label, "换模型 · 将全量重读");
+  assert.equal(switched.schedule.pendingFlips, 0);
+
+  // Future server clock skew pinned once by deriveThreadCacheObservation (never drifts forward)
+  const futureIso = new Date(t0 + 180_000).toISOString();
+  const obs1 = Logic.deriveThreadCacheObservation(
+    null,
+    { working: false, awaiting: null, compacting: false, model: "claude-opus-5-5", context: { ...baseCtx, updatedAt: futureIso } },
+    t0,
+  );
+  assert.equal(obs1.clampedContextUpdatedAt, t0);
+  const obs2 = Logic.deriveThreadCacheObservation(
+    obs1,
+    { working: false, awaiting: null, compacting: false, model: "claude-opus-5-5", context: { ...baseCtx, updatedAt: futureIso } },
+    t0 + 60_000,
+  );
+  assert.equal(obs2.clampedContextUpdatedAt, t0, "pinned future timestamp must not drift forward");
+
+  // Tooltip & aria-label formatting
+  const tip = Logic.formatCacheTooltip(fastTurn, t0 + 20_000, "zh");
+  assert.ok(tip.includes("已停留 45秒"));
+  assert.ok(tip.includes("≈120k tokens"));
+  assert.ok(tip.includes("换模型 / 改 effort"));
+  const aria = Logic.formatCacheAriaLabel(fastTurn, "zh");
+  assert.ok(aria.includes("预计至"));
+  assert.equal(aria.includes("45秒"), false, "aria-label must use absolute time, not relative seconds");
+});
+
+test("storage cacheTtlOverrides sanitization, immutability, equality, and rollback on failed prefs write", async () => {
+  // Use JSON.parse so "__proto__" is a genuine own enumerable property (prototype-pollution check)
+  const rawOverrides = JSON.parse(
+    '{"claudeAgent":60,"codex":"off","antigravity":"best_effort","__proto__":5,"constructor":10,"prototype":20,"badZero":0,"badFloat":5.5,"badHuge":99999,"badStr":"1h"}',
+  );
+  assert.equal(Object.prototype.hasOwnProperty.call(rawOverrides, "__proto__"), true);
+  const store = createMockStorage({
+    prefs: {
+      showCacheTimer: true,
+      cacheTtlOverrides: rawOverrides,
+    },
+  });
+
+  const p = Storage.getPrefs(store);
+  assert.equal(p.showCacheTimer, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(p.cacheTtlOverrides, "__proto__"), false);
+  assert.deepEqual(p.cacheTtlOverrides, {
+    claudeAgent: 60,
+    codex: "off",
+    antigravity: "best_effort",
+  });
+  // Mutating returned object must NOT mutate stored value
+  p.cacheTtlOverrides.claudeAgent = 5;
+  assert.equal(Storage.getPrefs(store).cacheTtlOverrides.claudeAgent, 60);
+
+  // Unchanged write performs 0 writes
+  store.resetWriteCount();
+  await Storage.setPrefsWithStatus(store, {
+    showCacheTimer: true,
+    cacheTtlOverrides: { claudeAgent: 60, codex: "off", antigravity: "best_effort" },
+  });
+  assert.equal(store.writes.length, 0);
+
+  // Failed write rolls back cacheTtlOverrides to last confirmed prefs
+  await Storage.setPrefsWithStatus(store, { cacheTtlOverrides: { claudeAgent: 60 } });
+  assert.deepEqual(Storage.getPrefs(store).cacheTtlOverrides, { claudeAgent: 60 });
+  const origSet = store.set.bind(store);
+  store.set = (key, value) => {
+    store.data.set(key, value); // mimic optimistic host cache before IDB abort
+    return Promise.reject(new Error("IDB quota exceeded"));
+  };
+  const failedRes = await Storage.setPrefsWithStatus(store, {
+    showCacheTimer: false,
+    cacheTtlOverrides: { claudeAgent: 5 },
+  });
+  assert.equal(failedRes.ok, false);
+  assert.equal(Storage.getPrefs(store).showCacheTimer, true);
+  assert.deepEqual(Storage.getPrefs(store).cacheTtlOverrides, { claudeAgent: 60 });
+  store.set = origSet;
+});
+
+test("end-to-end by-harness cache timer: default OFF, 4 pill combinations, C-flip animation invariants, reanchor key on focus/visibility/pageshow, hover tooltip refresh, and Settings overrides", async () => {
+  const mini = createMiniReact();
+  const storage = createMockStorage();
+  const m = JSON.parse(read("plugin.json"));
+  const bundle = m.entries.web.map(read).join("\n;\n");
+  const factory = new Function("host", `"use strict";\n${bundle}\n`);
+
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origDateNow = Date.now;
+  const origPerfNow = performance.now;
+
+  let nowWall = Date.UTC(2026, 5, 15, 14, 0, 0);
+  let nowMono = 10_000;
+  let docFocused = true;
+  let docVisible = true;
+  let useThreadsCalls = 0;
+  let openSettingsCalls = 0;
+
+  const advance = (ms) => {
+    nowWall += ms;
+    nowMono += ms;
+  };
+
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const makeTarget = (map) => ({
+    addEventListener(evt, fn) {
+      if (!map.has(evt)) map.set(evt, new Set());
+      map.get(evt).add(fn);
+    },
+    removeEventListener(evt, fn) {
+      map.get(evt)?.delete(fn);
+    },
+    dispatch(evt, payload = {}) {
+      for (const fn of Array.from(map.get(evt) || [])) fn(payload);
+    },
+  });
+
+  const sampleProviders = [
+    {
+      instanceId: "claudeAgent",
+      driver: "claudeAgent",
+      displayName: "Claude Code",
+      enabled: true,
+      models: ["claude-opus-5-5", "claude-sonnet-4-6"],
+    },
+    {
+      instanceId: "codex",
+      driver: "codex",
+      displayName: "Codex",
+      enabled: true,
+      models: ["gpt-5.6", "gpt-5.4"],
+    },
+    {
+      instanceId: "antigravity",
+      driver: "antigravity",
+      displayName: "Antigravity",
+      enabled: true,
+      models: ["gemini-3-pro"],
+    },
+    {
+      instanceId: "claudeAgent_magpie",
+      driver: "claudeAgent",
+      displayName: "Magpie Gateway",
+      enabled: true,
+      models: ["claude-opus-5-5", "codex/gpt-5.6", "gemini-3-pro"],
+    },
+  ];
+
+  let registeredOverlay = null;
+  let registeredSettings = null;
+  let dispose = null;
+
+  try {
+    Date.now = () => nowWall;
+    performance.now = () => nowMono;
+    globalThis.window = {
+      ...makeTarget(winListeners),
+      location: { hash: "#/local/t-cache", pathname: "/" },
+      history: {
+        pushState(_s, _t, url) {
+          if (typeof url === "string" && url.includes("#")) {
+            globalThis.window.location.hash = url.slice(url.indexOf("#"));
+          }
+        },
+        replaceState(_s, _t, url) {
+          if (typeof url === "string" && url.includes("#")) {
+            globalThis.window.location.hash = url.slice(url.indexOf("#"));
+          }
+        },
+      },
+    };
+    globalThis.document = {
+      ...makeTarget(docListeners),
+      hasFocus: () => docFocused,
+      get visibilityState() {
+        return docVisible ? "visible" : "hidden";
+      },
+    };
+
+    const host = {
+      React: mini.React,
+      h: mini.h,
+      storage,
+      useLang: () => "zh",
+      t: (zh) => zh,
+      openSettings: () => {
+        openSettingsCalls += 1;
+      },
+      register(slot, Comp) {
+        if (slot === "chat.overlay") registeredOverlay = Comp;
+        return () => {
+          if (registeredOverlay === Comp) registeredOverlay = null;
+        };
+      },
+      settings(Comp) {
+        registeredSettings = Comp;
+      },
+      agent: {
+        providers: () => sampleProviders.map((p) => ({ ...p })),
+        useThreads: () => {
+          useThreadsCalls += 1;
+          return [];
+        },
+        useProjects: () => [],
+      },
+    };
+
+    dispose = factory(host);
+    const root = mini.createRoot();
+
+    const makeOverlayProps = (extra = {}) => ({
+      threadKey: "local:t-cache",
+      environmentId: "local",
+      projectId: "proj-1",
+      embedded: false,
+      driver: "claudeAgent",
+      providerInstanceId: "claudeAgent",
+      providers: sampleProviders,
+      model: "claude-opus-5-5",
+      working: false,
+      awaiting: null,
+      compacting: false,
+      context: {
+        usedTokens: 128_000,
+        inputTokens: 120_000,
+        cachedInputTokens: 110_000,
+        outputTokens: 8_000,
+        updatedAt: new Date(nowWall - 20_000).toISOString(),
+      },
+      ...extra,
+    });
+
+    // 1. Default OFF (showCornerPill: false, showCacheTimer: false) -> renders null, 0 useThreads calls
+    assert.equal(root.mount(registeredOverlay, makeOverlayProps()), null);
+    assert.equal(useThreadsCalls, 0, "chat.overlay must never call useThreads");
+
+    // 2. Enable showCacheTimer ONLY (off/on) -> renders cache-only pill with valid C-flip slots
+    await Storage.setPrefs(storage, { showCacheTimer: true });
+    const cacheOnlyTree = root.rerender();
+    assert.equal(cacheOnlyTree.tag, "button");
+    assert.ok(cacheOnlyTree.props.className.includes("t3x-st-pill-cache-only"));
+    assert.equal(cacheOnlyTree.props["aria-live"], "off");
+    assert.equal(findNodes(cacheOnlyTree, (n) => n.props.className === "t3x-st-pill-sep").length, 0);
+
+    const stack1 = findNodes(cacheOnlyTree, (n) => n.props.className === "t3x-st-cache-stack")[0];
+    assert.ok(stack1, "cache stack must render");
+    const slots1 = findNodes(stack1, (n) => String(n.props.className || "").includes("t3x-st-cache-slot"));
+    assert.ok(slots1.length >= 2 && slots1.length <= 16);
+    // Runtime CSS animation invariant check on every slot
+    for (const sl of slots1) {
+      const st = sl.props.style || {};
+      if (st.animationDuration !== undefined) {
+        for (const dur of String(st.animationDuration).split(",")) {
+          assert.equal(dur.trim(), "1ms", "every C-flip animation duration must be 1ms");
+        }
+        assert.equal(String(st.animationName || "").includes("infinite"), false);
+      }
+    }
+
+    // Working (without awaiting) hides cache-only pill completely -> null
+    storage.resetWriteCount();
+    assert.equal(root.update(makeOverlayProps({ working: true, awaiting: null })), null);
+    assert.equal(storage.writes.length, 0, "streaming/working must perform 0 storage writes");
+
+    // Entering awaiting: "approval" while working=true immediately reveals countdown pill!
+    const awaitingTree = root.update(makeOverlayProps({ working: true, awaiting: "approval" }));
+    assert.equal(awaitingTree.tag, "button");
+    assert.ok(textContent(awaitingTree).includes("待批准"));
+
+    // Turn completes: back to idle countdown
+    advance(10_000);
+    const idleProps = makeOverlayProps({
+      working: false,
+      awaiting: null,
+      context: {
+        usedTokens: 128_000,
+        inputTokens: 120_000,
+        cachedInputTokens: 110_000,
+        outputTokens: 8_000,
+        updatedAt: new Date(nowWall).toISOString(),
+      },
+    });
+    const afterTurnTree = root.update(idleProps);
+    const stackBeforeUnrelated = findNodes(afterTurnTree, (n) => n.props.className === "t3x-st-cache-stack")[0];
+    const keyBefore = stackBeforeUnrelated.props.key;
+    const delay0Before = findNodes(
+      stackBeforeUnrelated,
+      (n) => String(n.props.className || "").includes("t3x-st-cache-slot"),
+    )[0].props.style.animationDelay;
+
+    // 3. Enable showCornerPill TOO (on/on) -> unified combined pill with cache LEFT, sep, screen-time RIGHT
+    advance(15_000);
+    await Storage.setPrefs(storage, { showCornerPill: true });
+    const combinedTree = root.rerender();
+    assert.ok(combinedTree.props.className.includes("t3x-st-pill-combined"));
+    assert.equal(findNodes(combinedTree, (n) => n.props.className === "t3x-st-pill-sep").length, 1);
+    const stackAfterUnrelated = findNodes(combinedTree, (n) => n.props.className === "t3x-st-cache-stack")[0];
+    // CRITICAL C-FLIP INVARIANT: unrelated re-render kept exact same scheduleKey AND exact same animationDelay!
+    assert.equal(stackAfterUnrelated.props.key, keyBefore);
+    assert.equal(
+      findNodes(stackAfterUnrelated, (n) => String(n.props.className || "").includes("t3x-st-cache-slot"))[0].props.style.animationDelay,
+      delay0Before,
+    );
+
+    // 4. Hover / focus refreshes tooltip title dynamically with exact seconds without changing scheduleKey!
+    const fakeBtn = { title: combinedTree.props.title };
+    advance(25_000);
+    combinedTree.props.onMouseEnter({ currentTarget: fakeBtn });
+    assert.notEqual(fakeBtn.title, combinedTree.props.title);
+    assert.ok(fakeBtn.title.includes("已停留"));
+
+    // 5. Window focus / visibilitychange(visible) / pageshow increments reanchorEpoch -> new key remounts stack!
+    docFocused = false;
+    globalThis.window.dispatch("blur");
+    advance(30_000);
+    docFocused = true;
+    globalThis.window.dispatch("focus");
+    const stackAfterFocus = findNodes(root.getTree(), (n) => n.props.className === "t3x-st-cache-stack")[0];
+    assert.notEqual(stackAfterFocus.props.key, keyBefore, "focus must bump reanchorEpoch and remount stack");
+
+    const keyAfterFocus = stackAfterFocus.props.key;
+    docVisible = false;
+    globalThis.document.dispatch("visibilitychange");
+    advance(5_000);
+    docVisible = true;
+    globalThis.document.dispatch("visibilitychange");
+    const stackAfterVis = findNodes(root.getTree(), (n) => n.props.className === "t3x-st-cache-stack")[0];
+    assert.notEqual(stackAfterVis.props.key, keyAfterFocus, "visibilitychange->visible must reanchor stack");
+
+    const keyAfterVis = stackAfterVis.props.key;
+    globalThis.window.dispatch("pageshow");
+    const stackAfterPageShow = findNodes(root.getTree(), (n) => n.props.className === "t3x-st-cache-stack")[0];
+    assert.notEqual(stackAfterPageShow.props.key, keyAfterVis, "pageshow must reanchor stack");
+
+    // 6. Model switch AND cross-harness switch while idle -> shows full re-read warning, 0 pending flips
+    const switchedTree = root.update({ ...idleProps, model: "gpt-5.6" });
+    assert.ok(textContent(switchedTree).includes("换模型 · 将全量重读"));
+    const switchedStack = findNodes(switchedTree, (n) => n.props.className === "t3x-st-cache-stack")[0];
+    assert.equal(switchedStack.props["data-cache-pending-flips"], "0");
+
+    // Cross-harness switch (composer picked codex while model stayed claude-opus-5-5, even with codex:1440!)
+    await Storage.setPrefs(storage, { cacheTtlOverrides: { codex: 1440 } });
+    const harnessSwitchTree = root.update({
+      ...idleProps,
+      driver: "codex",
+      providerInstanceId: "codex",
+      model: "claude-opus-5-5",
+    });
+    assert.ok(textContent(harnessSwitchTree).includes("换工具 · 将全量重读"));
+    assert.equal(textContent(harnessSwitchTree).includes("缓存至"), false);
+    await Storage.setPrefs(storage, { cacheTtlOverrides: {} });
+
+    // 6b. Returning to an unwatched thread with context === null must NEVER fabricate turnEndAt = now!
+    await Storage.setPrefs(storage, { showCornerPill: false });
+    root.update({
+      ...idleProps,
+      threadKey: "local:t-null-ctx",
+      driver: "claudeAgent",
+      providerInstanceId: "claudeAgent",
+      model: "claude-opus-5-5",
+      working: true,
+      context: null,
+    });
+    // Switch away to another thread -> cleanup marks t-null-ctx stale
+    root.update({
+      ...idleProps,
+      threadKey: "local:t-other",
+      working: false,
+      context: null,
+    });
+    advance(30 * 60_000);
+    // Return to t-null-ctx now idle with context: null -> must render null (no fabricated "cache 4m left")!
+    assert.equal(
+      root.update({
+        ...idleProps,
+        threadKey: "local:t-null-ctx",
+        driver: "claudeAgent",
+        providerInstanceId: "claudeAgent",
+        model: "claude-opus-5-5",
+        working: false,
+        context: null,
+      }),
+      null,
+      "returning to unwatched thread with null context must not fabricate warm countdown",
+    );
+    await Storage.setPrefs(storage, { showCornerPill: true });
+    root.update(idleProps);
+
+    // 7. Clicking combined pill opens Settings
+    root.getTree().props.onClick();
+    assert.equal(openSettingsCalls, 1);
+
+    // 8. Settings panel renders per-harness cache window controls and persists overrides cleanly
+    const mockUi = {
+      Section: ({ title, children }) => mini.h("section", { "data-section": title }, children),
+      Row: ({ title, control }) => mini.h("div", { "data-row": title }, control),
+      Switch: (props) =>
+        mini.h("button", {
+          "data-switch": props["aria-label"],
+          checked: props.checked,
+          onClick: () => props.onCheckedChange(!props.checked),
+        }),
+      Button: (props) =>
+        mini.h("button", { "data-btn": true, onClick: props.onClick }, props.children),
+      Badge: (props) => mini.h("span", { "data-badge": true }, props.children),
+      Select: (props) =>
+        mini.h("div", { "data-select": true, value: props.value, onValueChange: props.onValueChange }, props.children),
+      SelectTrigger: (props) =>
+        mini.h("button", { "data-select-trigger": props["aria-label"] }, props.children),
+      SelectValue: (props) => mini.h("span", null, props.children),
+      SelectPopup: (props) => mini.h("div", null, props.children),
+      SelectItem: (props) => mini.h("div", { "data-select-item": props.value }, props.children),
+      toast: { add() {} },
+    };
+
+    const settingsRoot = mini.createRoot();
+    const sTree = settingsRoot.mount(registeredSettings, { ui: mockUi });
+    const sText = textContent(sTree);
+    assert.ok(sText.includes("各 Harness 缓存窗口配置"));
+    assert.ok(sText.includes("Claude Code"));
+    assert.ok(sText.includes("1 小时"));
+    assert.ok(sText.includes("多模型网关"));
+
+    // Codex (gpt-5.6 + gpt-5.4) is single-vendor OpenAI, NOT Multi-model gateway!
+    const codexRow = findNodes(
+      sTree,
+      (n) => n.props.className === "t3x-st-cache-harness-row" && textContent(n).includes("Codex"),
+    )[0];
+    assert.ok(codexRow);
+    assert.ok(textContent(codexRow).includes("OpenAI"));
+    assert.equal(textContent(codexRow).includes("多模型网关"), false, "Codex must be badged OpenAI, not Multi-model gateway");
+
+    // Select 1h override (60) for Claude Code
+    const claudeRow = findNodes(
+      sTree,
+      (n) => n.props.className === "t3x-st-cache-harness-row" && textContent(n).includes("Claude Code"),
+    )[0];
+    assert.ok(claudeRow);
+    const claudeSelect = findNodes(claudeRow, (n) => n.props["data-select"] === true)[0];
+    await claudeSelect.props.onValueChange("60");
+    assert.deepEqual(Storage.getPrefs(storage).cacheTtlOverrides, { claudeAgent: 60 });
+
+    // Switch back to "auto" -> deletes override key
+    await claudeSelect.props.onValueChange("auto");
+    assert.deepEqual(Storage.getPrefs(storage).cacheTtlOverrides, {});
+
+    // Toggle showCacheTimer OFF -> hides per-harness panel AND returns pill to legacy screen-time only
+    const cacheSwitch = findNodes(
+      settingsRoot.rerender(),
+      (n) => n.props["data-switch"] === "按 Harness 显示缓存停留提示",
+    )[0];
+    assert.ok(cacheSwitch);
+    await cacheSwitch.props.onClick();
+    assert.equal(Storage.getPrefs(storage).showCacheTimer, false);
+    assert.equal(textContent(settingsRoot.rerender()).includes("各 Harness 缓存窗口配置"), false);
+
+    const backToLegacy = root.rerender();
+    assert.equal(findNodes(backToLegacy, (n) => n.props.className === "t3x-st-cache-stack").length, 0);
+    assert.equal(findNodes(backToLegacy, (n) => n.props.className === "t3x-st-pill-sep").length, 0);
+
+    // 9. Round 2 regressions: mid-run picker switch, 150s stream switch/remount/off-screen end, and draft composite isolation
+    await Storage.setPrefs(storage, {
+      showCornerPill: false,
+      showCacheTimer: true,
+      cacheTtlOverrides: { codex: 1440 },
+    });
+
+    // 9a. Mid-run composer picker switch during Claude turn must NOT corrupt lastRun* to Codex!
+    globalThis.window.location.hash = "#/local/t-midrun";
+    globalThis.window.dispatch("hashchange");
+    const midStart = nowWall;
+    root.update(
+      makeOverlayProps({
+        threadKey: "local:t-midrun",
+        driver: "claudeAgent",
+        providerInstanceId: "claudeAgent",
+        model: "claude-opus-5-5",
+        working: false,
+        context: null,
+      }),
+    );
+    advance(1_000);
+    root.update(
+      makeOverlayProps({
+        threadKey: "local:t-midrun",
+        driver: "claudeAgent",
+        providerInstanceId: "claudeAgent",
+        model: "claude-opus-5-5",
+        working: true,
+        context: null,
+      }),
+    );
+    // User changes composer picker to codex/gpt-5.6 while Claude is still streaming
+    advance(5_000);
+    root.update(
+      makeOverlayProps({
+        threadKey: "local:t-midrun",
+        driver: "codex",
+        providerInstanceId: "codex",
+        model: "gpt-5.6",
+        working: true,
+        context: {
+          usedTokens: 120_000,
+          inputTokens: 118_000,
+          cachedInputTokens: 100_000,
+          outputTokens: 2_000,
+          updatedAt: new Date(nowWall).toISOString(),
+        },
+      }),
+    );
+    advance(5_000);
+    const midEndTree = root.update(
+      makeOverlayProps({
+        threadKey: "local:t-midrun",
+        driver: "codex",
+        providerInstanceId: "codex",
+        model: "gpt-5.6",
+        working: false,
+        context: {
+          usedTokens: 122_000,
+          inputTokens: 118_000,
+          cachedInputTokens: 100_000,
+          outputTokens: 4_000,
+          updatedAt: new Date(nowWall).toISOString(),
+        },
+      }),
+    );
+    assert.ok(textContent(midEndTree).includes("换模型 · 将全量重读"));
+    assert.equal(textContent(midEndTree).includes("缓存至"), false);
+    void midStart;
+
+    // 9b. 150s Claude stream with thread switch & off-screen completion:
+    // preserves live-observed message_start when host supplies positive requestId continuity!
+    await Storage.setPrefs(storage, { cacheTtlOverrides: {} });
+    globalThis.window.location.hash = "#/local/t-long";
+    globalThis.window.dispatch("hashchange");
+    root.update(
+      makeOverlayProps({
+        threadKey: "local:t-long",
+        driver: "claudeAgent",
+        providerInstanceId: "claudeAgent",
+        model: "claude-opus-5-5",
+        working: false,
+        context: null,
+      }),
+    );
+    advance(1_000);
+    const reqStartMs = nowWall;
+    root.update(
+      makeOverlayProps({
+        threadKey: "local:t-long",
+        driver: "claudeAgent",
+        providerInstanceId: "claudeAgent",
+        model: "claude-opus-5-5",
+        working: true,
+        context: {
+          requestId: "req-long-150s",
+          usedTokens: 120_000,
+          inputTokens: 120_000,
+          cachedInputTokens: 110_000,
+          outputTokens: 0,
+          updatedAt: new Date(reqStartMs).toISOString(),
+        },
+      }),
+    );
+    // Switch away to another thread for 180s; stream ends off-screen at reqStartMs + 150s with matching requestId
+    advance(20_000);
+    globalThis.window.location.hash = "#/local/t-away";
+    globalThis.window.dispatch("hashchange");
+    root.update(
+      makeOverlayProps({
+        threadKey: "local:t-away",
+        driver: "claudeAgent",
+        providerInstanceId: "claudeAgent",
+        model: "claude-opus-5-5",
+        working: false,
+        context: null,
+      }),
+    );
+    advance(160_000); // nowWall = reqStartMs + 180s -> true remaining on 5m = 120s (2m), NOT 210s (4m)!
+    globalThis.window.location.hash = "#/local/t-long";
+    globalThis.window.dispatch("hashchange");
+    const retAfterEndTree = root.update(
+      makeOverlayProps({
+        threadKey: "local:t-long",
+        driver: "claudeAgent",
+        providerInstanceId: "claudeAgent",
+        model: "claude-opus-5-5",
+        working: false,
+        context: {
+          requestId: "req-long-150s",
+          usedTokens: 124_000,
+          inputTokens: 120_000,
+          cachedInputTokens: 110_000,
+          outputTokens: 4_000,
+          updatedAt: new Date(reqStartMs + 150_000).toISOString(),
+        },
+      }),
+    );
+    assert.ok(
+      textContent(retAfterEndTree).includes("缓存剩 2 分"),
+      `expected exact 2m left after 180s elapsed from message_start, got: ${textContent(retAfterEndTree)}`,
+    );
+
+    // 9c. Reused overlay moving URL-first from unsent Claude draft to unrelated saved Codex thread must NOT inherit draft model!
+    globalThis.window.location.hash = "#/draft/d-unsent";
+    globalThis.window.dispatch("hashchange");
+    root.update(
+      makeOverlayProps({
+        threadKey: "draft-unsent-key",
+        driver: "claudeAgent",
+        providerInstanceId: "claudeAgent",
+        model: "claude-opus-5-5",
+        working: false,
+        context: null,
+      }),
+    );
+    globalThis.window.location.hash = "#/local/t-codex-fresh";
+    globalThis.window.dispatch("hashchange");
+    const codexFreshTree = root.update(
+      makeOverlayProps({
+        threadKey: "local:t-codex-fresh",
+        driver: "codex",
+        providerInstanceId: "codex",
+        model: "gpt-5.6",
+        working: false,
+        context: {
+          usedTokens: 50_000,
+          inputTokens: 48_000,
+          cachedInputTokens: 40_000,
+          outputTokens: 2_000,
+          updatedAt: new Date(nowWall - 120_000).toISOString(),
+        },
+      }),
+    );
+    assert.equal(textContent(codexFreshTree).includes("换模型"), false);
+    assert.ok(textContent(codexFreshTree).includes("缓存 ≤30 分?"));
+
+    // 9d. Off-screen new turn on a different model after leaving idle clears old lastRun* cleanly
+    globalThis.window.location.hash = "#/local/t-offscreen-switch";
+    globalThis.window.dispatch("hashchange");
+    root.update(
+      makeOverlayProps({
+        threadKey: "local:t-offscreen-switch",
+        driver: "claudeAgent",
+        providerInstanceId: "claudeAgent",
+        model: "claude-opus-5-5",
+        working: false,
+        context: {
+          usedTokens: 60_000,
+          inputTokens: 58_000,
+          cachedInputTokens: 40_000,
+          outputTokens: 2_000,
+          updatedAt: new Date(nowWall - 10_000).toISOString(),
+        },
+      }),
+    );
+    // Leave thread while idle -> marks stale
+    globalThis.window.location.hash = "#/local/t-away2";
+    globalThis.window.dispatch("hashchange");
+    root.update(
+      makeOverlayProps({
+        threadKey: "local:t-away2",
+        working: false,
+        context: null,
+      }),
+    );
+    advance(60_000);
+    // While off-screen, a Codex/gpt-5.6 turn completed with new usage; return to thread
+    globalThis.window.location.hash = "#/local/t-offscreen-switch";
+    globalThis.window.dispatch("hashchange");
+    const offscreenCodexTree = root.update(
+      makeOverlayProps({
+        threadKey: "local:t-offscreen-switch",
+        driver: "codex",
+        providerInstanceId: "codex",
+        model: "gpt-5.6",
+        working: false,
+        context: {
+          usedTokens: 70_000,
+          inputTokens: 66_000,
+          cachedInputTokens: 50_000,
+          outputTokens: 4_000,
+          updatedAt: new Date(nowWall - 5_000).toISOString(),
+        },
+      }),
+    );
+    assert.equal(textContent(offscreenCodexTree).includes("换模型"), false);
+    assert.ok(textContent(offscreenCodexTree).includes("缓存 ≤30 分?"));
+
+    settingsRoot.unmount();
+    root.unmount();
+    dispose();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    Date.now = origDateNow;
+    performance.now = origPerfNow;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Smooth C-Flip Screen-Time Pill, Multi-Day Thread Continuity, & Thread Rename
+// ---------------------------------------------------------------------------
+
+test("buildScreenTimeSchedule covers exact 1s sub-minute ticks, 1m minute flips, 60s auto-pause dot flip, and strict slot invariants", () => {
+  // 1. Paused -> single static slot, 0 pending flips
+  const paused = Logic.buildScreenTimeSchedule({
+    baseMs: 720_000,
+    running: false,
+    remainingIdleMs: 60_000,
+    lang: "en",
+  });
+  assert.equal(paused.slots.length, 1);
+  assert.equal(paused.pendingFlips, 0);
+  assert.equal(paused.slots[0].label, "12m");
+  assert.equal(paused.slots[0].paused, true);
+  assert.equal(paused.slots[0].delayOnMs, 0);
+  assert.equal(paused.slots[0].delayOffMs, null);
+
+  // 2. Running from 0ms with 60s auto-pause -> 0s..59s (60 active 1s slots) + 1m paused at 60_000ms = 61 slots
+  const fromZero = Logic.buildScreenTimeSchedule({
+    baseMs: 0,
+    running: true,
+    remainingIdleMs: 60_000,
+    lang: "en",
+  });
+  assert.equal(fromZero.slots.length, 61);
+  assert.equal(fromZero.pendingFlips, 60);
+  assert.equal(fromZero.slots[0].label, "0s");
+  assert.equal(fromZero.slots[0].paused, false);
+  assert.equal(fromZero.slots[1].label, "1s");
+  assert.equal(fromZero.slots[1].delayOnMs, 1000);
+  assert.equal(fromZero.slots[59].label, "59s");
+  assert.equal(fromZero.slots[59].delayOnMs, 59_000);
+  assert.equal(fromZero.slots[59].delayOffMs, 60_000);
+  assert.equal(fromZero.slots[60].label, "1m");
+  assert.equal(fromZero.slots[60].paused, true);
+  assert.equal(fromZero.slots[60].delayOnMs, 60_000);
+  assert.equal(fromZero.slots[60].delayOffMs, null);
+
+  // 3. Running from 55.3s (55_300ms) with 60s auto-pause -> 55s -> 56s@700ms .. 59s@3700ms -> 1m@4700ms (active) -> 1m@60000ms (paused)
+  const crossMin = Logic.buildScreenTimeSchedule({
+    baseMs: 55_300,
+    running: true,
+    remainingIdleMs: 60_000,
+    lang: "zh",
+  });
+  assert.equal(crossMin.slots[0].label, "55秒");
+  assert.equal(crossMin.slots[1].label, "56秒");
+  assert.equal(crossMin.slots[1].delayOnMs, 700);
+  assert.equal(crossMin.slots[5].label, "1分钟");
+  assert.equal(crossMin.slots[5].delayOnMs, 4700);
+  assert.equal(crossMin.slots[5].paused, false);
+  assert.equal(crossMin.slots[6].label, "1分钟");
+  assert.equal(crossMin.slots[6].delayOnMs, 60_000);
+  assert.equal(crossMin.slots[6].paused, true);
+  assert.equal(crossMin.slots.length, 7);
+
+  // 4. Running >= 1m (12m 20s = 740_000ms) with 60s auto-pause -> ONLY 3 slots!
+  //    [0..40s): 12m active, [40s..60s): 13m active, [60s..∞): 13m paused
+  const overMin = Logic.buildScreenTimeSchedule({
+    baseMs: 740_000,
+    running: true,
+    remainingIdleMs: 60_000,
+    lang: "en",
+  });
+  assert.equal(overMin.slots.length, 3);
+  assert.deepEqual(
+    overMin.slots.map((s) => [s.delayOnMs, s.delayOffMs, s.label, s.paused]),
+    [
+      [0, 40_000, "12m", false],
+      [40_000, 60_000, "13m", false],
+      [60_000, null, "13m", true],
+    ],
+  );
+
+  // 5. Long idle caps with auto-pause OFF (15m / 30m / 60m / 120m) cover the full cap without freezing at 3m!
+  const cap30From0 = Logic.buildScreenTimeSchedule({
+    baseMs: 0,
+    running: true,
+    remainingIdleMs: 30 * 60_000,
+    lang: "en",
+  });
+  assert.ok(cap30From0.slots.length <= Logic.MAX_SCREEN_TIME_SLOTS);
+  assert.equal(cap30From0.slots[cap30From0.slots.length - 1].label, "30m");
+  assert.equal(cap30From0.slots[cap30From0.slots.length - 1].paused, true);
+  assert.equal(cap30From0.slots[cap30From0.slots.length - 2].label, "29m");
+  assert.equal(cap30From0.slots[cap30From0.slots.length - 2].paused, false);
+
+  const cap120From0 = Logic.buildScreenTimeSchedule({
+    baseMs: 0,
+    running: true,
+    remainingIdleMs: 120 * 60_000,
+    lang: "en",
+  });
+  assert.ok(cap120From0.slots.length <= Logic.MAX_SCREEN_TIME_SLOTS);
+  assert.equal(cap120From0.slots[cap120From0.slots.length - 1].label, "2h");
+  assert.equal(cap120From0.slots[cap120From0.slots.length - 1].paused, true);
+  const maxMinuteGap120 = Math.max(
+    ...cap120From0.slots
+      .slice(61)
+      .map((s, idx, arr) => (idx === 0 ? 0 : s.delayOnMs - arr[idx - 1].delayOnMs)),
+  );
+  assert.ok(
+    maxMinuteGap120 <= 5 * 60_000,
+    `expected smooth <=5m stride across 120m cap, got ${maxMinuteGap120}ms`,
+  );
+
+  const cap120From1m = Logic.buildScreenTimeSchedule({
+    baseMs: 60_000,
+    running: true,
+    remainingIdleMs: 120 * 60_000,
+    lang: "en",
+  });
+  assert.ok(cap120From1m.slots.length <= Logic.MAX_SCREEN_TIME_SLOTS);
+  assert.equal(cap120From1m.slots[cap120From1m.slots.length - 1].label, "2h 1m");
+  assert.equal(cap120From1m.slots[cap120From1m.slots.length - 1].paused, true);
+  assert.ok(cap120From1m.slots[cap120From1m.slots.length - 2].delayOnMs >= 118 * 60_000);
+
+  // 6. Strict non-overlapping monotonic invariants across sampled inputs
+  for (const baseMs of [0, 1, 999, 1000, 59_500, 59_999, 60_000, 240_000, 250_321, 3_599_000]) {
+    for (const rem of [0, 1, 500, 15_000, 60_000, 1_800_000, 3_600_000, 7_200_000, Infinity]) {
+      const sched = Logic.buildScreenTimeSchedule({
+        baseMs,
+        running: true,
+        remainingIdleMs: rem,
+        lang: "en",
+      });
+      assert.ok(sched.slots.length >= 1 && sched.slots.length <= Logic.MAX_SCREEN_TIME_SLOTS);
+      assert.equal(sched.slots[0].delayOnMs, 0);
+      assert.equal(sched.slots[0].active, true);
+      assert.equal(sched.slots[sched.slots.length - 1].delayOffMs, null);
+      for (let i = 1; i < sched.slots.length; i += 1) {
+        assert.ok(sched.slots[i].delayOnMs > sched.slots[i - 1].delayOnMs);
+        assert.equal(sched.slots[i - 1].delayOffMs, sched.slots[i].delayOnMs);
+      }
+    }
+  }
+});
+
+test("T3 Code 0.1.14 thread switching (unbound pushState, microtask-deferred hash, reused overlay, multi-day 8m+4m=12m) never resets CornerPill", async () => {
+  const m = JSON.parse(read("plugin.json"));
+  const bundle = m.entries.web.map(read).join("\n;\n");
+  const activateExtension = new Function("host", `"use strict";\n${bundle}\n`);
+
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origDateNow = Date.now;
+  const origPerfNow = performance.now;
+
+  // Start right after midnight (2026-12-08 00:05:00 local) with 8m already recorded yesterday (2026-12-07)
+  // and 4m recorded today (2026-12-08), matching Settings 7d total = 12m!
+  let fakeWall = new Date(2026, 11, 8, 0, 5, 0, 0).getTime();
+  let fakeMono = 10_000;
+  Date.now = () => fakeWall;
+  performance.now = () => fakeMono;
+
+  const advance = (ms) => {
+    fakeWall += ms;
+    fakeMono += ms;
+  };
+
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const location = { pathname: "/index.html", search: "", hash: "#/local/thread-A" };
+  // Native pushState/replaceState that strictly checks receiver `this === history`!
+  const nativePush = function (state, title, url) {
+    if (this !== history) throw new TypeError("Illegal invocation");
+    const s = String(url || "");
+    const idx = s.indexOf("#");
+    location.hash = idx >= 0 ? s.slice(idx) : "";
+  };
+  const history = {
+    pushState: nativePush,
+    replaceState: nativePush,
+  };
+
+  globalThis.window = {
+    location,
+    history,
+    addEventListener(evt, fn) {
+      if (!winListeners.has(evt)) winListeners.set(evt, new Set());
+      winListeners.get(evt).add(fn);
+    },
+    removeEventListener(evt, fn) {
+      winListeners.get(evt)?.delete(fn);
+    },
+    dispatch(evt, ev) {
+      for (const fn of Array.from(winListeners.get(evt) || [])) fn(ev);
+    },
+  };
+  globalThis.document = {
+    hasFocus: () => true,
+    visibilityState: "visible",
+    addEventListener(evt, fn) {
+      if (!docListeners.has(evt)) docListeners.set(evt, new Set());
+      docListeners.get(evt).add(fn);
+    },
+    removeEventListener(evt, fn) {
+      docListeners.get(evt)?.delete(fn);
+    },
+    dispatch(evt, ev) {
+      for (const fn of Array.from(docListeners.get(evt) || [])) fn(ev);
+    },
+  };
+
+  try {
+    const mini = createMiniReact();
+    const storage = createMockStorage({
+      prefs: {
+        trackingEnabled: true,
+        showCornerPill: true,
+        inactivityPauseEnabled: true,
+        retentionDays: 90,
+        maxIdleCapMinutes: 30,
+      },
+      index: { version: 1, days: ["2026-12-07", "2026-12-08"] },
+      "day:2026-12-07": {
+        day: "2026-12-07",
+        totalMs: 480_000,
+        commits: 30,
+        threads: {
+          "local/thread-A": {
+            ms: 480_000,
+            visits: 30,
+            firstAt: new Date(2026, 11, 7, 22, 45, 0, 0).getTime(),
+            lastAt: new Date(2026, 11, 7, 23, 59, 0, 0).getTime(),
+            models: { "gemini-4-neon": 480_000 },
+          },
+        },
+        models: { "gemini-4-neon": 480_000 },
+        hourlyMs: new Array(24).fill(0),
+      },
+      "day:2026-12-08": {
+        day: "2026-12-08",
+        totalMs: 240_000,
+        commits: 19,
+        threads: {
+          "local/thread-A": {
+            ms: 240_000,
+            visits: 19,
+            firstAt: new Date(2026, 11, 8, 0, 0, 10, 0).getTime(),
+            lastAt: new Date(2026, 11, 8, 0, 4, 50, 0).getTime(),
+            models: { "gemini-4-neon": 240_000 },
+          },
+        },
+        models: { "gemini-4-neon": 240_000 },
+        hourlyMs: new Array(24).fill(0),
+      },
+    });
+
+    let Overlay = null;
+    const dispose = activateExtension({
+      React: mini.React,
+      h: mini.h,
+      storage,
+      useLang: () => "en",
+      t: (_zh, en) => en,
+      register(slot, Comp) {
+        if (slot === "chat.overlay") Overlay = Comp;
+        return () => {};
+      },
+      settings: () => () => {},
+    });
+
+    const root = mini.createRoot();
+    const propsA = {
+      threadKey: "local:thread-A",
+      environmentId: "local",
+      projectId: "proj-1",
+      model: "gemini-4-neon",
+    };
+    const propsB = {
+      threadKey: "local:thread-B",
+      environmentId: "local",
+      projectId: "proj-1",
+      model: "gemini-4-neon",
+    };
+
+    // Mount Thread A -> must immediately show 12m (8m yesterday + 4m today), active green dot, and C-flip to 13m@60s
+    const pillA1 = root.mount(Overlay, propsA);
+    assert.equal(visibleScreenTimeSlot(pillA1, 0).label, "12m");
+    assert.equal(visibleScreenTimeSlot(pillA1, 0).paused, false);
+    assert.ok(pillA1.props.title.includes("12m"));
+    assert.ok(pillA1.props.title.includes("today: 4m"));
+
+    // Spend 30s on Thread A, then user clicks Thread B in sidebar: simulate TanStack Router rendering propsB BEFORE unbound pushState!
+    advance(30_000);
+    globalThis.document.dispatch("pointerdown", { isTrusted: true, clientX: 80, clientY: 160 });
+    root.update(propsB);
+    const unboundPush = globalThis.window.history.pushState;
+    unboundPush({}, "", "/index.html#/local/thread-B");
+    assert.equal(location.hash, "#/local/thread-B");
+    const pillB = root.getTree();
+    assert.equal(visibleScreenTimeSlot(pillB, 0).label, "0s");
+    assert.equal(visibleScreenTimeSlot(pillB, 0).paused, false);
+    // Thread A's 30s was committed to today's bucket (240s + 30s = 270s)
+    assert.equal(Storage.getDayBucket(storage, "2026-12-08").threads["local/thread-A"].ms, 270_000);
+
+    // Quick <500ms visit on Thread B (does NOT commit B), then user clicks BACK to Thread A!
+    advance(200);
+    globalThis.document.dispatch("pointerdown", { isTrusted: true, clientX: 80, clientY: 120 });
+    root.update(propsA);
+    unboundPush({}, "", "/index.html#/local/thread-A");
+    const pillA2 = root.getTree();
+    // Must NEVER reset to 0s or drop to 4m — still 12m (12m 30s), active green dot, flips to 13m at +30s!
+    assert.equal(visibleScreenTimeSlot(pillA2, 0).label, "12m");
+    assert.equal(visibleScreenTimeSlot(pillA2, 0).paused, false);
+    assert.equal(visibleScreenTimeSlot(pillA2, 30_000).label, "13m");
+    assert.equal(visibleScreenTimeSlot(pillA2, 30_000).paused, false);
+    assert.equal(visibleScreenTimeSlot(pillA2, 60_000).label, "13m");
+    assert.equal(visibleScreenTimeSlot(pillA2, 60_000).paused, true);
+
+    // Non-thread T3 routes like #/projects/proj-1 and #/threads/local/thread-A must be treated as non_thread
+    assert.equal(Logic.parseRoute("#/projects/proj-1").kind, "non_thread");
+    assert.equal(Logic.parseRoute("#/threads/local/thread-A").kind, "non_thread");
+    assert.equal(Logic.parseRoute("#/linked/env1/env2/tid").kind, "non_thread");
+
+    root.unmount();
+    dispose();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    Date.now = origDateNow;
+    performance.now = origPerfNow;
+  }
+});
+
+test("Smooth C-flip streaming stability, throttled activity re-anchor, hover tooltip refresh, and cache/screen-time independence", async () => {
+  const m = JSON.parse(read("plugin.json"));
+  const bundle = m.entries.web.map(read).join("\n;\n");
+  const activateExtension = new Function("host", `"use strict";\n${bundle}\n`);
+
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origDateNow = Date.now;
+  const origPerfNow = performance.now;
+
+  let fakeWall = new Date(2026, 11, 8, 10, 0, 0, 0).getTime();
+  let fakeMono = 50_000;
+  Date.now = () => fakeWall;
+  performance.now = () => fakeMono;
+  const advance = (ms) => {
+    fakeWall += ms;
+    fakeMono += ms;
+  };
+
+  const winListeners = new Map();
+  const docListeners = new Map();
+  globalThis.window = {
+    location: { pathname: "/", hash: "#/local/t-smooth" },
+    addEventListener(evt, fn) {
+      if (!winListeners.has(evt)) winListeners.set(evt, new Set());
+      winListeners.get(evt).add(fn);
+    },
+    removeEventListener(evt, fn) {
+      winListeners.get(evt)?.delete(fn);
+    },
+  };
+  globalThis.document = {
+    hasFocus: () => true,
+    visibilityState: "visible",
+    addEventListener(evt, fn) {
+      if (!docListeners.has(evt)) docListeners.set(evt, new Set());
+      docListeners.get(evt).add(fn);
+    },
+    removeEventListener(evt, fn) {
+      docListeners.get(evt)?.delete(fn);
+    },
+    dispatch(evt, ev) {
+      for (const fn of Array.from(docListeners.get(evt) || [])) fn(ev);
+    },
+  };
+
+  try {
+    const mini = createMiniReact();
+    const storage = createMockStorage({
+      prefs: {
+        trackingEnabled: true,
+        showCornerPill: true,
+        showCacheTimer: true,
+        inactivityPauseEnabled: true,
+        retentionDays: 90,
+        maxIdleCapMinutes: 30,
+      },
+    });
+    let Overlay = null;
+    const dispose = activateExtension({
+      React: mini.React,
+      h: mini.h,
+      storage,
+      useLang: () => "zh",
+      t: (zh) => zh,
+      register(slot, Comp) {
+        if (slot === "chat.overlay") Overlay = Comp;
+        return () => {};
+      },
+      settings: () => () => {},
+    });
+
+    const root = mini.createRoot();
+    const baseProps = {
+      threadKey: "local:t-smooth",
+      environmentId: "local",
+      projectId: "p1",
+      driver: "claudeAgent",
+      providerInstanceId: "claudeAgent",
+      model: "claude-opus-5-5",
+      working: false,
+      awaiting: null,
+      context: {
+        usedTokens: 50_000,
+        inputTokens: 45_000,
+        cachedInputTokens: 40_000,
+        outputTokens: 5_000,
+        updatedAt: new Date(fakeWall - 5_000).toISOString(),
+      },
+    };
+
+    const tree0 = root.mount(Overlay, baseProps);
+    const stStack0 = findNodes(tree0, (n) => n.props.className === "t3x-st-time-stack")[0];
+    const cacheStack0 = findNodes(tree0, (n) => n.props.className === "t3x-st-cache-stack")[0];
+    assert.ok(stStack0 && cacheStack0, "both C-flip stacks must render in combined pill");
+    const stKey0 = stStack0.props.key;
+    const cacheKey0 = cacheStack0.props.key;
+    const stDelay1Before = findNodes(stStack0, (n) =>
+      String(n.props.className || "").includes("t3x-st-time-slot"),
+    )[1].props.style.animationDelay;
+    const cacheDelay0Before = findNodes(cacheStack0, (n) =>
+      String(n.props.className || "").includes("t3x-st-cache-slot"),
+    )[0].props.style.animationDelay;
+
+    // 50 normal LLM streaming renders (working: true, awaiting: null -> HIDES cache segment!) over 25s
+    // with NO human actions -> 0 storage writes, screen-time stack stays a DIRECT child of <button>
+    // with exact same key and unchanged animationDelay (fixing P1 combined-pill remount regression!).
+    storage.resetWriteCount();
+    assert.ok(
+      tree0.children.some((c) => c && c.props && c.props.className === "t3x-st-time-stack"),
+      "screen-time stack must be a direct child of <button> when cache is visible",
+    );
+    for (let i = 0; i < 50; i += 1) {
+      advance(500);
+      const t = root.update({
+        ...baseProps,
+        working: true,
+        awaiting: null,
+        context: { ...baseProps.context },
+      });
+      // Cache segment is hidden during normal streaming
+      assert.equal(findNodes(t, (n) => n.props.className === "t3x-st-cache-stack").length, 0);
+      assert.equal(findNodes(t, (n) => n.props.className === "t3x-st-pill-sep").length, 0);
+      // Screen-time stack remains a DIRECT child of <button> with exact same key & animationDelay!
+      const directSt = t.children.find(
+        (c) => c && c.props && c.props.className === "t3x-st-time-stack",
+      );
+      assert.ok(directSt, "screen-time stack must stay a direct child of <button> when cache hides");
+      assert.equal(directSt.props.key, stKey0, "normal streaming hide/show must never remount screen-time stack");
+      assert.equal(
+        findNodes(directSt, (n) => String(n.props.className || "").includes("t3x-st-time-slot"))[1]
+          .props.style.animationDelay,
+        stDelay1Before,
+      );
+    }
+    // Turn completes -> cache segment REAPPEARS, and screen-time stack STILL keeps exact parent & key!
+    const afterTurnTree = root.update(baseProps);
+    assert.equal(findNodes(afterTurnTree, (n) => n.props.className === "t3x-st-cache-stack").length, 1);
+    const directStAfterTurn = afterTurnTree.children.find(
+      (c) => c && c.props && c.props.className === "t3x-st-time-stack",
+    );
+    assert.ok(directStAfterTurn, "screen-time stack stays direct child of <button> when cache reappears");
+    assert.equal(directStAfterTurn.props.key, stKey0);
+    assert.equal(storage.writes.length, 0, "0 storage writes during streaming");
+
+    // Verify P2 #2: priorDaysMs memoization performs ZERO historical day reads on 3s activity re-anchors!
+    storage.data.set("index", { version: 1, days: ["2026-12-01", "2026-12-02", "2026-12-03"] });
+    for (const d of ["2026-12-01", "2026-12-02", "2026-12-03"]) {
+      storage.data.set(`day:${d}`, {
+        day: d,
+        totalMs: 60_000,
+        commits: 1,
+        threads: { "local/t-smooth": { ms: 60_000, visits: 1, firstAt: 1, lastAt: 2, models: {} } },
+        models: {},
+        hourlyMs: new Array(24).fill(0),
+      });
+    }
+    const origGet = storage.get.bind(storage);
+    let historicalReads = 0;
+    storage.get = (k, fb) => {
+      if (typeof k === "string" && k.startsWith("day:2026-12-0") && k !== "day:2026-12-08") {
+        historicalReads += 1;
+      }
+      return origGet(k, fb);
+    };
+
+    // Hovering after 25s dynamically updates tooltip to live 25秒 without mutating stack
+    const fakeBtn = { title: root.getTree().props.title };
+    root.getTree().props.onMouseEnter({ currentTarget: fakeBtn });
+    assert.ok(fakeBtn.title.includes("25秒"), `expected live 25秒 in tooltip, got: ${fakeBtn.title}`);
+
+    // Now simulate human keydown at t=25s (exceeds 3s reanchor threshold) -> extends screen-time
+    // C-flip horizon to t=85s while keeping cache C-flip stack 100% untouched AND performing 0 prior-day reads!
+    const cacheStackBeforeAct = findNodes(
+      root.getTree(),
+      (n) => n.props.className === "t3x-st-cache-stack",
+    )[0];
+    const cacheKeyBeforeAct = cacheStackBeforeAct.props.key;
+    const cacheDelayBeforeAct = findNodes(cacheStackBeforeAct, (n) =>
+      String(n.props.className || "").includes("t3x-st-cache-slot"),
+    )[0].props.style.animationDelay;
+
+    historicalReads = 0;
+    globalThis.document.dispatch("keydown", { isTrusted: true, key: "a" });
+    assert.equal(
+      historicalReads,
+      0,
+      "3s human activity re-anchor (notifyUi) must perform 0 historical day bucket reads",
+    );
+    const afterActTree = root.getTree();
+    const stStackAfterAct = findNodes(afterActTree, (n) => n.props.className === "t3x-st-time-stack")[0];
+    const cacheStackAfterAct = findNodes(
+      afterActTree,
+      (n) => n.props.className === "t3x-st-cache-stack",
+    )[0];
+    assert.notEqual(stStackAfterAct.props.key, stKey0, "human activity must extend screen-time C-flip horizon");
+    assert.equal(visibleScreenTimeSlot(afterActTree, 0).label, "25秒");
+    assert.equal(visibleScreenTimeSlot(afterActTree, 35_000).label, "1分钟");
+    assert.equal(visibleScreenTimeSlot(afterActTree, 35_000).paused, false);
+    assert.equal(visibleScreenTimeSlot(afterActTree, 60_000).paused, true);
+    // Cache C-flip stack MUST NOT be disturbed by screen-time activity re-anchor!
+    assert.equal(cacheStackAfterAct.props.key, cacheKeyBeforeAct);
+    assert.equal(
+      findNodes(cacheStackAfterAct, (n) => String(n.props.className || "").includes("t3x-st-cache-slot"))[0]
+        .props.style.animationDelay,
+      cacheDelayBeforeAct,
+    );
+    assert.equal(storage.writes.length, 0, "activity re-anchor performs 0 storage writes");
+
+    // Regression: non-human span transition (setModel at idle t+55s preserving old lastActivityMono)
+    // followed 1s later by genuine human keydown MUST immediately re-anchor pause horizon to 60s
+    // (never suppressed by 3s throttle against `nowMono`!).
+    advance(55_000);
+    root.update({ ...baseProps, model: "claude-sonnet-4-6" });
+    const afterModelTree = root.getTree();
+    assert.equal(visibleScreenTimeSlot(afterModelTree, 5_000).paused, true);
+    advance(1_000);
+    globalThis.document.dispatch("keydown", { isTrusted: true, key: "b" });
+    const afterKeyAfterModel = root.getTree();
+    assert.equal(
+      visibleScreenTimeSlot(afterKeyAfterModel, 5_000).paused,
+      false,
+      "keydown 1s after non-human setModel must immediately extend pause horizon to 60s",
+    );
+    assert.equal(visibleScreenTimeSlot(afterKeyAfterModel, 59_999).paused, false);
+    assert.equal(visibleScreenTimeSlot(afterKeyAfterModel, 60_000).paused, true);
+
+    storage.get = origGet;
+    void cacheKey0;
+    void cacheDelay0Before;
+
+    root.unmount();
+    dispose();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    Date.now = origDateNow;
+    performance.now = origPerfNow;
+  }
+});
+
+test("Renaming a thread preserves 100% of prior & live screen time and updates displayed/cached title", async () => {
+  const m = JSON.parse(read("plugin.json"));
+  const bundle = m.entries.web.map(read).join("\n;\n");
+  const activateExtension = new Function("host", `"use strict";\n${bundle}\n`);
+
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origDateNow = Date.now;
+  const origPerfNow = performance.now;
+
+  let fakeWall = new Date(2026, 11, 8, 12, 0, 0, 0).getTime();
+  let fakeMono = 10_000;
+  Date.now = () => fakeWall;
+  performance.now = () => fakeMono;
+
+  globalThis.window = {
+    location: { pathname: "/", hash: "#/local/t-rename-uuid" },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = {
+    hasFocus: () => true,
+    visibilityState: "visible",
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    const mini = createMiniReact();
+    const storage = createMockStorage({
+      prefs: { trackingEnabled: true, showCornerPill: true, retentionDays: 90, maxIdleCapMinutes: 30 },
+      index: { version: 1, days: ["2026-12-07", "2026-12-08"] },
+      "day:2026-12-07": {
+        day: "2026-12-07",
+        totalMs: 300_000,
+        commits: 5,
+        threads: {
+          "local/t-rename-uuid": {
+            ms: 300_000,
+            visits: 5,
+            firstAt: fakeWall - 86_400_000,
+            lastAt: fakeWall - 80_000_000,
+            models: { "gemini-4-neon": 300_000 },
+          },
+        },
+        models: { "gemini-4-neon": 300_000 },
+        hourlyMs: new Array(24).fill(0),
+      },
+      "day:2026-12-08": {
+        day: "2026-12-08",
+        totalMs: 120_000,
+        commits: 2,
+        threads: {
+          "local/t-rename-uuid": {
+            ms: 120_000,
+            visits: 2,
+            firstAt: fakeWall - 3_600_000,
+            lastAt: fakeWall - 60_000,
+            models: { "gemini-4-neon": 120_000 },
+          },
+        },
+        models: { "gemini-4-neon": 120_000 },
+        hourlyMs: new Array(24).fill(0),
+      },
+      meta: {
+        "local/t-rename-uuid": {
+          environmentId: "local",
+          threadId: "t-rename-uuid",
+          projectId: "p1",
+          title: "Old Thread Title",
+          model: "gemini-4-neon",
+        },
+      },
+    });
+
+    let currentLiveThreads = [
+      {
+        environmentId: "local",
+        threadId: "t-rename-uuid",
+        projectId: "p1",
+        title: "Old Thread Title",
+        model: "gemini-4-neon",
+      },
+    ];
+    let Overlay = null;
+    let Settings = null;
+    const dispose = activateExtension({
+      React: mini.React,
+      h: mini.h,
+      storage,
+      useLang: () => "en",
+      t: (_zh, en) => en,
+      agent: {
+        useThreads: () => currentLiveThreads,
+        useProjects: () => [{ environmentId: "local", projectId: "p1", title: "AgentScreenTime" }],
+      },
+      register(slot, Comp) {
+        if (slot === "chat.overlay") Overlay = Comp;
+        return () => {};
+      },
+      settings(Comp) {
+        Settings = Comp;
+        return () => {};
+      },
+    });
+
+    const overlayRoot = mini.createRoot();
+    const pillBefore = overlayRoot.mount(Overlay, {
+      threadKey: "local:t-rename-uuid",
+      environmentId: "local",
+      projectId: "p1",
+      model: "gemini-4-neon",
+    });
+    assert.equal(visibleScreenTimeSlot(pillBefore, 0).label, "7m"); // 5m + 2m
+
+    // Rename thread in T3 Code (updateMetadata changes ONLY title; environmentId & threadId are immutable!)
+    currentLiveThreads = [
+      {
+        environmentId: "local",
+        threadId: "t-rename-uuid",
+        projectId: "p1",
+        title: "Renamed Plugin Thread",
+        model: "gemini-4-neon",
+      },
+    ];
+    fakeWall += 60_000;
+    fakeMono += 60_000;
+
+    // Open Settings -> flushes live 60s span (total now 8m), shows Renamed Plugin Thread as ONE row of 8m,
+    // and syncs meta[key].title in a single meta write!
+    storage.resetWriteCount();
+    const settingsRoot = mini.createRoot();
+    const settingsTree = settingsRoot.mount(Settings, { ui: {} });
+    assert.ok(textContent(settingsTree).includes("Renamed Plugin Thread"));
+    assert.equal(textContent(settingsTree).includes("Old Thread Title"), false);
+    assert.ok(textContent(settingsTree).includes("8m"));
+    assert.equal(Storage.getMetaMap(storage)["local/t-rename-uuid"].title, "Renamed Plugin Thread");
+    assert.equal(
+      storage.writes.filter((w) => w.key === "meta").length,
+      1,
+      "title rename synced into meta in at most 1 write",
+    );
+
+    // Even if thread is later archived/absent from liveThreads, renamed title & all 8m remain intact!
+    currentLiveThreads = [];
+    const archivedTree = settingsRoot.rerender();
+    assert.ok(textContent(archivedTree).includes("Renamed Plugin Thread"));
+    assert.ok(textContent(archivedTree).includes("8m"));
+
+    settingsRoot.unmount();
+    // Returning to overlay still shows continuous 8m!
+    const pillAfter = overlayRoot.rerender();
+    assert.equal(visibleScreenTimeSlot(pillAfter, 0).label, "8m");
+
+    overlayRoot.unmount();
+    dispose();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    Date.now = origDateNow;
+    performance.now = origPerfNow;
+  }
+});
+
+test("Codex xhigh #1-#7 regressions: non-human gates, exact pause-dot sync, uncertain/equal-input cache, draft contention isolation, off-screen attribution invalidation, clock rollback latch, and input-token threshold", async () => {
+  const t0 = Date.UTC(2026, 11, 8, 12, 0, 0);
+  const minute = 60_000;
+  const toIso = (v) => new Date(v).toISOString();
+  const claude = { driver: "claudeAgent", model: "claude-sonnet-4-6", providerInstanceId: "claudeAgent" };
+  const codex = { driver: "codex", model: "gpt-5.4", providerInstanceId: "codex" };
+
+  // #2a. Off-screen 8m Claude request with completion-only updatedAt (host dropped promptCacheExpiresAt):
+  // MUST NOT claim tone "warm" / "4m left"; surfaces honest uncertain_countdown (≤5m?), flipping to definite expired at updatedAt + 5m.
+  {
+    const ctx = {
+      usedTokens: 9000,
+      inputTokens: 8000,
+      outputTokens: 1000,
+      cachedInputTokens: 0,
+      updatedAt: toIso(t0 + 8 * minute),
+    };
+    const obs = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: ctx }, t0 + 8 * minute, 0);
+    const st = Logic.evaluateCacheState({
+      enabled: true,
+      lang: "en",
+      ...claude,
+      context: ctx,
+      now: t0 + 8 * minute,
+      nowMono: 0,
+      lastRunModel: obs.lastRunModel,
+      lastRunProviderInstanceId: obs.lastRunProviderInstanceId,
+      lastRunDriver: obs.lastRunDriver,
+      observedTurnStartAt: obs.turnStartAt,
+      observedTurnEndAt: obs.turnEndAt,
+      observedRequestStartAt: obs.lastRequestStartAt,
+      observedAnchorWall: obs.anchorObservedWall,
+      observedAnchorMono: obs.anchorObservedMono,
+      highWaterNow: obs.highWaterNow,
+      clampedContextUpdatedAt: obs.clampedContextUpdatedAt,
+    });
+    assert.equal(st.visible, true);
+    assert.equal(st.kind, "uncertain_countdown");
+    assert.equal(st.tone, "uncertain");
+    assert.equal(st.anchorConfidence, "unknown_start");
+    assert.equal(st.label, "cache ≤5m?");
+    assert.equal(st.schedule.slots.at(-1).tone, "expired");
+    assert.equal(st.schedule.slots.at(-1).label, "cache expired");
+    const tip = Logic.formatCacheTooltip(st, t0 + 8 * minute, "en");
+    assert.ok(tip.includes("request start unknown"));
+    assert.ok(tip.includes("may already be expired"));
+
+    // With authoritative durationMs (8m) or promptCacheExpiresAt (t0 + 5m): immediately definite expired!
+    const withDur = Logic.evaluateCacheState({
+      enabled: true,
+      lang: "en",
+      ...claude,
+      context: { ...ctx, durationMs: 8 * minute },
+      now: t0 + 8 * minute,
+    });
+    assert.equal(withDur.tone, "expired");
+    assert.equal(withDur.label, "cache expired");
+    const withExp = Logic.evaluateCacheState({
+      enabled: true,
+      lang: "en",
+      ...claude,
+      context: { ...ctx, promptCacheExpiresAt: toIso(t0 + 5 * minute) },
+      now: t0 + 8 * minute,
+    });
+    assert.equal(withExp.tone, "expired");
+    assert.equal(withExp.label, "cache expired");
+  }
+
+  // #2b. Two sequential model requests in one turn with EQUAL inputTokens (8000):
+  // second message_start (outputTokens resets 1000 -> 0) advances lastRequestStartAt to t0 + 4m (3m left, warm).
+  {
+    const mkCtx = (at, output) => ({
+      usedTokens: 8000 + output,
+      inputTokens: 8000,
+      outputTokens: output,
+      cachedInputTokens: 0,
+      updatedAt: toIso(at),
+    });
+    let obs = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: null }, t0 - 1000, 0);
+    obs = Logic.deriveThreadCacheObservation(obs, { ...claude, working: true, context: mkCtx(t0, 0) }, t0, 1000);
+    obs = Logic.deriveThreadCacheObservation(obs, { ...claude, working: true, context: mkCtx(t0 + 20_000, 1000) }, t0 + 20_000, 21_000);
+    const req2Start = t0 + 4 * minute;
+    obs = Logic.deriveThreadCacheObservation(obs, { ...claude, working: true, context: mkCtx(req2Start, 0) }, req2Start, 4 * minute + 1000);
+    const finish = req2Start + 2 * minute;
+    const finishCtx = mkCtx(finish, 512);
+    obs = Logic.deriveThreadCacheObservation(obs, { ...claude, working: false, context: finishCtx }, finish, 6 * minute + 1000);
+    assert.equal(obs.lastRequestStartAt, req2Start);
+    const st = Logic.evaluateCacheState({
+      enabled: true,
+      lang: "en",
+      ...claude,
+      context: finishCtx,
+      now: finish,
+      nowMono: 6 * minute + 1000,
+      lastRunModel: obs.lastRunModel,
+      lastRunProviderInstanceId: obs.lastRunProviderInstanceId,
+      lastRunDriver: obs.lastRunDriver,
+      observedTurnStartAt: obs.turnStartAt,
+      observedTurnEndAt: obs.turnEndAt,
+      observedRequestStartAt: obs.lastRequestStartAt,
+      observedAnchorWall: obs.anchorObservedWall,
+      observedAnchorMono: obs.anchorObservedMono,
+      highWaterNow: obs.highWaterNow,
+      clampedContextUpdatedAt: obs.clampedContextUpdatedAt,
+    });
+    assert.equal(st.anchorAt, req2Start);
+    assert.equal(st.tone, "warm");
+    assert.equal(st.label, "cache 3m left");
+  }
+
+  // #4. Completed off-screen run after leaving working=true invalidates stale harness attribution
+  // (no false Model switched warning blaming Claude), while reconciling when context names the run harness.
+  {
+    const prev = Logic.deriveThreadCacheObservation(
+      null,
+      { ...claude, working: true, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: toIso(t0) } },
+      t0,
+      0,
+    );
+    const later = t0 + 3 * minute;
+    const ctx = { usedTokens: 16_000, inputTokens: 14_500, outputTokens: 1500, updatedAt: toIso(later) };
+    const newer = Logic.deriveThreadCacheObservation({ ...prev, stale: true }, { ...codex, working: false, context: ctx }, later, 3 * minute);
+    assert.equal(newer.lastRunProviderInstanceId, null);
+    assert.equal(newer.lastRunModel, null);
+    assert.equal(newer.attributionUncertain, true);
+    const st = Logic.evaluateCacheState({
+      enabled: true,
+      lang: "en",
+      ...codex,
+      context: ctx,
+      now: later,
+      nowMono: 3 * minute,
+      lastRunModel: newer.lastRunModel,
+      lastRunProviderInstanceId: newer.lastRunProviderInstanceId,
+      lastRunDriver: newer.lastRunDriver,
+      attributionUncertain: newer.attributionUncertain,
+      observedRequestStartAt: newer.lastRequestStartAt,
+      clampedContextUpdatedAt: newer.clampedContextUpdatedAt,
+    });
+    assert.notEqual(st.kind, "model_switched");
+    assert.equal(st.attributionUncertain, true);
+
+    // When host reports run attribution directly on context, reconcile to codex without uncertainty
+    const attributed = Logic.deriveThreadCacheObservation(
+      { ...prev, stale: true },
+      { ...codex, working: false, context: { ...ctx, providerInstanceId: "codex", model: "gpt-5.4", driver: "codex" } },
+      later,
+      3 * minute,
+    );
+    assert.equal(attributed.lastRunProviderInstanceId, "codex");
+    assert.equal(attributed.attributionUncertain, false);
+  }
+
+  // #7. Output tokens never trigger false cacheability; missing inputTokens flagged uncertain
+  {
+    const below = Logic.evaluateCacheState({
+      enabled: true,
+      lang: "en",
+      driver: "claudeAgent",
+      providerInstanceId: "claudeAgent",
+      model: "claude-opus-4-6",
+      working: false,
+      context: { usedTokens: 5500, inputTokens: 500, outputTokens: 5000, updatedAt: toIso(t0) },
+      now: t0,
+    });
+    assert.equal(below.visible, false);
+    assert.equal(below.reason, "below_min_tokens");
+
+    const missingInput = Logic.evaluateCacheState({
+      enabled: true,
+      lang: "en",
+      driver: "cursor",
+      providerInstanceId: "cursor",
+      model: "gpt-5.6",
+      working: false,
+      context: { usedTokens: 42_000, inputTokens: null, outputTokens: null, updatedAt: toIso(t0) },
+      now: t0,
+    });
+    assert.equal(missingInput.visible, true);
+    assert.equal(missingInput.inputTokensUncertain, true);
+    assert.ok(Logic.formatCacheTooltip(missingInput, t0, "en").includes("prompt input count unreported"));
+  }
+
+  // End-to-end web.js + ui.js verification for #1, #3, #5, #6
+  const m = JSON.parse(read("plugin.json"));
+  const bundle = m.entries.web.map(read).join("\n;\n");
+  const activateExtension = new Function("host", `"use strict";\n${bundle}\n`);
+
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const origDateNow = Date.now;
+  const origPerfNow = performance.now;
+
+  let fakeWall = t0;
+  let fakeMono = 0;
+  let docFocused = true;
+  let docVisible = true;
+  let userActivationActive = false;
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const advance = (ms) => {
+    fakeWall += ms;
+    fakeMono += ms;
+  };
+
+  Date.now = () => fakeWall;
+  performance.now = () => fakeMono;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { userActivation: { get isActive() { return userActivationActive; } } },
+  });
+  const location = { pathname: "/", hash: "#/env/t1" };
+  globalThis.window = {
+    location,
+    history: {
+      pushState(_s, _t, url) {
+        if (typeof url === "string" && url.includes("#")) location.hash = url.slice(url.indexOf("#"));
+      },
+      replaceState(_s, _t, url) {
+        if (typeof url === "string" && url.includes("#")) location.hash = url.slice(url.indexOf("#"));
+      },
+    },
+    addEventListener(evt, fn) {
+      if (!winListeners.has(evt)) winListeners.set(evt, new Set());
+      winListeners.get(evt).add(fn);
+    },
+    removeEventListener(evt, fn) {
+      winListeners.get(evt)?.delete(fn);
+    },
+    dispatch(evt, ev) {
+      for (const fn of Array.from(winListeners.get(evt) || [])) fn(ev);
+    },
+  };
+  globalThis.document = {
+    hasFocus: () => docFocused,
+    get visibilityState() { return docVisible ? "visible" : "hidden"; },
+    addEventListener(evt, fn) {
+      if (!docListeners.has(evt)) docListeners.set(evt, new Set());
+      docListeners.get(evt).add(fn);
+    },
+    removeEventListener(evt, fn) {
+      docListeners.get(evt)?.delete(fn);
+    },
+    dispatch(evt, ev) {
+      for (const fn of Array.from(docListeners.get(evt) || [])) fn(ev);
+    },
+  };
+
+  try {
+    const mini = createMiniReact();
+    const storage = createMockStorage({
+      prefs: {
+        trackingEnabled: true,
+        showCornerPill: true,
+        showCacheTimer: true,
+        inactivityPauseEnabled: true,
+        retentionDays: 90,
+        maxIdleCapMinutes: 30,
+      },
+    });
+    let Overlay = null;
+    const dispose = activateExtension({
+      React: mini.React,
+      h: mini.h,
+      storage,
+      useLang: () => "en",
+      t: (_zh, en) => en,
+      register(slot, Comp) {
+        if (slot === "chat.overlay") Overlay = Comp;
+        return () => {};
+      },
+      settings: () => () => {},
+    });
+
+    const root = mini.createRoot();
+    const baseProps = {
+      threadKey: "env:t1",
+      environmentId: "env",
+      projectId: "proj",
+      driver: "claudeAgent",
+      providerInstanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+      working: false,
+      context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: toIso(t0) },
+    };
+    root.mount(Overlay, baseProps);
+
+    // #5. Trusted keypress at t = 2.5s immediately extends pause-dot deadline to t = 62.5s (NEVER turns grey at 60.5s!)
+    advance(2_500);
+    globalThis.document.dispatch("keydown", { isTrusted: true, key: "ArrowLeft" });
+    const afterShortKey = root.getTree();
+    assert.equal(visibleScreenTimeSlot(afterShortKey, 58_000).paused, false, "must stay active at t=60.5s");
+    assert.equal(visibleScreenTimeSlot(afterShortKey, 59_999).paused, false, "must stay active at t=62.499s");
+    assert.equal(visibleScreenTimeSlot(afterShortKey, 60_000).paused, true, "must flip grey at exact t=62.5s");
+
+    // #1a. After idle deadline (t = 63s), programmatic execCommand-style trusted `input` without recent direct gesture stays PAUSED
+    // (even if browser transient userActivation.isActive happens to be true)!
+    advance(60_500); // fakeMono = 63_000
+    assert.ok(root.rerender().props.title.includes("paused due to inactivity"));
+    userActivationActive = true;
+    globalThis.document.dispatch("beforeinput", { isTrusted: true, inputType: "insertText" });
+    globalThis.document.dispatch("input", { isTrusted: true, inputType: "insertText" });
+    assert.ok(root.rerender().props.title.includes("paused due to inactivity"), "programmatic trusted input must not resume");
+
+    // #1b. Untrusted blur/focus (isTrusted: false) AND mismatched trusted blur (while hasFocus()===true) must NOT resume!
+    globalThis.window.dispatch("blur", { isTrusted: false });
+    globalThis.window.dispatch("focus", { isTrusted: false });
+    assert.ok(root.rerender().props.title.includes("paused due to inactivity"), "untrusted blur/focus must not resume");
+    globalThis.window.dispatch("blur", { isTrusted: true }); // docFocused is STILL true!
+    globalThis.window.dispatch("focus", { isTrusted: true });
+    assert.ok(root.rerender().props.title.includes("paused due to inactivity"), "mismatched focus state must not resume");
+
+    // #1c. Programmatic pushState + mounting destination overlay without human input stays PAUSED and accrues 0ms!
+    globalThis.window.history.pushState(null, "", "#/env/t2");
+    root.update({ ...baseProps, threadKey: "env:t2" });
+    advance(5_000);
+    const afterProgNav = root.rerender();
+    assert.ok(afterProgNav.props.title.includes("paused due to inactivity"));
+    assert.ok(afterProgNav.props.title.includes("This thread total: 0s"));
+
+    // #6. Wall-clock rollback after 10 minutes cannot revive expired cache (even after focus re-anchor!)
+    advance(10 * minute); // fakeMono = 668_000, fakeWall = t0 + 11m8s -> definitely expired
+    const expTree = root.rerender();
+    const expSlot = findNodes(expTree, (n) => String(n.props.className || "").includes("t3x-st-cache-slot"))[0];
+    assert.equal(textContent(expSlot), "cache expired");
+    // Roll system wall clock BACK to t0 + 30s while monotonic performance.now() stays at 668_000!
+    fakeWall = t0 + 30_000;
+    docFocused = false;
+    globalThis.window.dispatch("blur", { isTrusted: true });
+    docFocused = true;
+    globalThis.window.dispatch("focus", { isTrusted: true });
+    const afterRollback = root.rerender();
+    const afterRollbackSlots = findNodes(afterRollback, (n) =>
+      String(n.props.className || "").includes("t3x-st-cache-slot"),
+    );
+    assert.equal(afterRollbackSlots.length, 1);
+    assert.equal(textContent(afterRollbackSlots[0]), "cache expired", "wall-clock rollback must never revive expired cache");
+    const fakeBtn = { title: afterRollback.props.title };
+    afterRollback.props.onMouseEnter({ currentTarget: fakeBtn });
+    assert.ok(fakeBtn.title.includes("expired"), `hover tooltip must still show expired, got: ${fakeBtn.title}`);
+
+    // #3. Rejected draft overlay mounted in same commit cannot overwrite winner's cache observation or refcount!
+    root.unmount();
+    globalThis.window.history.replaceState(null, "", "#/draft/probe-contention");
+    const pairRoot = mini.createRoot();
+    const winnerProps = {
+      ...baseProps,
+      threadKey: "env:draft-winner",
+      driver: "codex",
+      providerInstanceId: "codex",
+      model: "gpt-5.4",
+      context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: toIso(fakeWall) },
+    };
+    const loserProps = {
+      ...winnerProps,
+      threadKey: "env:draft-loser",
+      driver: "claudeAgent",
+      providerInstanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+    };
+    const PairComp = ({ showLoser }) =>
+      mini.h(
+        "div",
+        null,
+        mini.h(Overlay, { ...winnerProps, key: "winner" }),
+        showLoser ? mini.h(Overlay, { ...loserProps, key: "loser" }) : null,
+      );
+    pairRoot.mount(PairComp, { showLoser: true });
+    // After loser yields, only winner renders a cache stack (loser drops to null) and removing loser keeps Codex clean!
+    const afterRemoveLoser = pairRoot.update({ showLoser: false });
+    const winnerText = textContent(afterRemoveLoser);
+    assert.equal(winnerText.includes("Model switched"), false, `winner must not be poisoned: ${winnerText}`);
+    assert.equal(winnerText.includes("Harness switched"), false, `winner must not be poisoned: ${winnerText}`);
+    assert.ok(winnerText.includes("cache ≤5m?"), `winner must retain OpenAI gpt-5.4 policy, got: ${winnerText}`);
+    const winnerBtn = findNodes(afterRemoveLoser, (n) => n.tag === "button")[0];
+    assert.ok(winnerBtn && winnerBtn.props.title.includes("OpenAI"), `expected OpenAI tooltip, got: ${winnerBtn?.props?.title}`);
+
+    pairRoot.unmount();
+    dispose();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    if (origNavigator) {
+      Object.defineProperty(globalThis, "navigator", origNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+    Date.now = origDateNow;
+    performance.now = origPerfNow;
+  }
+});
+
+test("Codex xhigh Round 2 #1-#8 regressions: stale ambiguity, hover rollback latch, unmount-before-promote draft cache, partial run identity, 59m upstream expiry buckets, omitted requestedAt retention, gesture-timestamp input cap, and expired unknown-start tooltip", async () => {
+  const t0 = Date.UTC(2026, 11, 8, 12, 0, 0);
+  const minute = 60_000;
+  const toIso = (v) => new Date(v).toISOString();
+  const claude = { driver: "claudeAgent", model: "claude-sonnet-4-6", providerInstanceId: "claudeAgent" };
+  const codex = { driver: "codex", model: "gpt-5.4", providerInstanceId: "codex" };
+
+  // R2 #1. Off-screen equal-input/cached-input second request without positive requestId MUST NOT inherit old exact expiry
+  {
+    const first = Logic.deriveThreadCacheObservation(
+      null,
+      { ...claude, working: true, context: { usedTokens: 8000, inputTokens: 8000, outputTokens: 0, cachedInputTokens: 0, updatedAt: toIso(t0) } },
+      t0,
+      0,
+    );
+    const live = Logic.deriveThreadCacheObservation(
+      first,
+      { ...claude, working: true, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, cachedInputTokens: 0, updatedAt: toIso(t0 + 20_000) } },
+      t0 + 20_000,
+      20_000,
+    );
+    const finish = t0 + 6 * minute;
+    const ctx2 = { usedTokens: 9200, inputTokens: 8000, outputTokens: 1200, cachedInputTokens: 0, updatedAt: toIso(finish) };
+    const returned = Logic.deriveThreadCacheObservation({ ...live, stale: true }, { ...claude, working: false, context: ctx2 }, finish, 6 * minute);
+    assert.equal(returned.lastRequestStartAt, null, "ambiguous off-screen update must drop old exact requestStartAt");
+    const st = Logic.evaluateCacheState({
+      enabled: true,
+      lang: "en",
+      ...claude,
+      context: ctx2,
+      now: finish,
+      nowMono: 6 * minute,
+      observedRequestStartAt: returned.lastRequestStartAt,
+      clampedContextUpdatedAt: returned.clampedContextUpdatedAt,
+    });
+    assert.equal(st.kind, "uncertain_countdown");
+    assert.equal(st.tone, "uncertain");
+    assert.equal(st.label, "cache ≤5m?");
+  }
+
+  // R2 #4. Partial off-screen run identity (only context.model supplied) clears old harness and avoids bogus harness-switch warning
+  {
+    const prev = Logic.deriveThreadCacheObservation(
+      null,
+      { ...claude, working: true, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: toIso(t0) } },
+      t0,
+      0,
+    );
+    const later = t0 + 6 * minute;
+    const partialOverlay = { ...codex, model: claude.model };
+    const freshCtx = { usedTokens: 15_500, inputTokens: 14_000, outputTokens: 1500, updatedAt: toIso(later), model: claude.model };
+    const partial = Logic.deriveThreadCacheObservation({ ...prev, stale: true }, { ...partialOverlay, working: false, context: freshCtx }, later, 6 * minute);
+    assert.equal(partial.lastRunModel, claude.model);
+    assert.equal(partial.lastRunProviderInstanceId, null, "unsupplied harness must be cleared");
+    assert.equal(partial.lastRunDriver, null, "unsupplied driver must be cleared");
+    assert.equal(partial.attributionUncertain, true);
+    const display = Logic.evaluateCacheState({
+      enabled: true,
+      lang: "en",
+      ...partialOverlay,
+      context: freshCtx,
+      now: later,
+      lastRunModel: partial.lastRunModel,
+      lastRunProviderInstanceId: partial.lastRunProviderInstanceId,
+      lastRunDriver: partial.lastRunDriver,
+      attributionUncertain: partial.attributionUncertain,
+    });
+    assert.notEqual(display.kind, "model_switched");
+  }
+
+  // R2 #5. Authoritative promptCacheExpiresAt 59m ahead with 5m default TTL sizes buckets from authoritative expiry
+  {
+    const ctx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: toIso(t0), promptCacheExpiresAt: toIso(t0 + 59 * minute) };
+    const q = Logic.evaluateCacheState({ enabled: true, lang: "en", ...claude, context: ctx, now: t0 });
+    assert.equal(q.expiresAt, t0 + 59 * minute);
+    assert.equal(q.label, "cache 50m+ left");
+    assert.equal(q.schedule.slots[1].delayOnMs, 9 * minute, "next flip must occur in 9m, not 55m");
+  }
+
+  // R2 #8. Unknown-start tooltip keeps completion wording even AFTER expiry (never relabels completion as request start)
+  {
+    const completion = t0 + 8 * minute;
+    const ctx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: toIso(completion) };
+    const stBefore = Logic.evaluateCacheState({ enabled: true, lang: "en", ...claude, context: ctx, now: completion });
+    const stAfter = Logic.evaluateCacheState({ enabled: true, lang: "en", ...claude, context: ctx, now: completion + 5 * minute });
+    assert.equal(stAfter.tone, "expired");
+    const lineBefore = Logic.formatCacheTooltip(stBefore, completion, "en").split("\n")[0];
+    const lineAfter = Logic.formatCacheTooltip(stAfter, completion + 5 * minute, "en").split("\n")[0];
+    assert.ok(lineBefore.includes("request start unknown"));
+    assert.ok(lineAfter.includes("request start unknown"), `expired tooltip must preserve unknown-start qualification: ${lineAfter}`);
+    assert.equal(lineAfter.includes("(request start "), false, `must not relabel completion as request start: ${lineAfter}`);
+  }
+
+  // End-to-end R2 #2 (hover rollback latch), #3 (draft unmount before saved remount), #6 (requestedAt omitted), #7 (scripted input after key)
+  const m = JSON.parse(read("plugin.json"));
+  const bundle = m.entries.web.map(read).join("\n;\n");
+  const activateExtension = new Function("host", `"use strict";\n${bundle}\n`);
+
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origDateNow = Date.now;
+  const origPerfNow = performance.now;
+
+  let fakeWall = t0;
+  let fakeMono = 0;
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const location = { pathname: "/", hash: "#/draft/promo-r2" };
+  Date.now = () => fakeWall;
+  performance.now = () => fakeMono;
+  globalThis.window = {
+    location,
+    history: {
+      pushState(_s, _t, url) {
+        if (typeof url === "string" && url.includes("#")) location.hash = url.slice(url.indexOf("#"));
+      },
+      replaceState(_s, _t, url) {
+        if (typeof url === "string" && url.includes("#")) location.hash = url.slice(url.indexOf("#"));
+      },
+    },
+    addEventListener(evt, fn) {
+      if (!winListeners.has(evt)) winListeners.set(evt, new Set());
+      winListeners.get(evt).add(fn);
+    },
+    removeEventListener(evt, fn) {
+      winListeners.get(evt)?.delete(fn);
+    },
+    dispatch(evt, ev) {
+      for (const fn of Array.from(winListeners.get(evt) || [])) fn(ev);
+    },
+  };
+  globalThis.document = {
+    hasFocus: () => true,
+    visibilityState: "visible",
+    addEventListener(evt, fn) {
+      if (!docListeners.has(evt)) docListeners.set(evt, new Set());
+      docListeners.get(evt).add(fn);
+    },
+    removeEventListener(evt, fn) {
+      docListeners.get(evt)?.delete(fn);
+    },
+    dispatch(evt, ev) {
+      for (const fn of Array.from(docListeners.get(evt) || [])) fn(ev);
+    },
+  };
+
+  try {
+    const mini = createMiniReact();
+    const storage = createMockStorage({
+      prefs: { trackingEnabled: true, showCornerPill: true, showCacheTimer: true, inactivityPauseEnabled: true, retentionDays: 0 },
+    });
+    let Overlay = null;
+    const dispose = activateExtension({
+      React: mini.React,
+      h: mini.h,
+      storage,
+      useLang: () => "en",
+      t: (_zh, en) => en,
+      register(slot, Comp) {
+        if (slot === "chat.overlay") Overlay = Comp;
+        return () => {};
+      },
+      settings: () => () => {},
+    });
+
+    // R2 #3: Draft observes message_start -> finishes ("cache 4m left") -> unmounts BEFORE replaceState -> saved remount keeps "cache 4m left"!
+    const root1 = mini.createRoot();
+    const promoBase = {
+      threadKey: "env:draft-promo",
+      environmentId: "env",
+      projectId: "proj",
+      ...claude,
+    };
+    root1.mount(Overlay, {
+      ...promoBase,
+      working: true,
+      context: { usedTokens: 8000, inputTokens: 8000, outputTokens: 0, cachedInputTokens: 0, updatedAt: t0 },
+    });
+    fakeWall = t0 + 100_000;
+    fakeMono = 100_000;
+    const doneCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, cachedInputTokens: 0, updatedAt: t0 + 100_000 };
+    const draftTree = root1.update({ ...promoBase, working: false, context: doneCtx });
+    assert.ok(textContent(draftTree).includes("cache 4m left"));
+    root1.unmount();
+    globalThis.window.history.replaceState(null, "", "#/env/draft-promo");
+    const root2 = mini.createRoot();
+    const savedTree = root2.mount(Overlay, { ...promoBase, working: false, context: doneCtx });
+    assert.ok(
+      textContent(savedTree).includes("cache 4m left"),
+      `remounted saved thread must retain draft request start, got: ${textContent(savedTree)}`,
+    );
+
+    // R2 #2: Hover-only sleep advance (wall +6m, mono +10s) latches expiry so subsequent wall rollback still reports expired on hover!
+    fakeMono = 110_000;
+    fakeWall = t0 + 360_000;
+    const btn1 = { title: savedTree.props.title };
+    savedTree.props.onMouseEnter({ currentTarget: btn1 });
+    assert.ok(btn1.title.includes("window likely expired"), `expected expired on hover: ${btn1.title}`);
+    fakeMono = 110_001;
+    fakeWall = t0 + 110_001;
+    const btn2 = { title: savedTree.props.title };
+    savedTree.props.onMouseEnter({ currentTarget: btn2 });
+    assert.ok(btn2.title.includes("window likely expired"), `hover expiry must not reverse after rollback: ${btn2.title}`);
+
+    // R2 #6: Adding requestedAt on unchanged usage updates countdown and stays retained when next render omits requestedAt
+    root2.unmount();
+    fakeWall = t0;
+    fakeMono = 0;
+    globalThis.window.history.replaceState(null, "", "#/env/meta-drop");
+    const root3 = mini.createRoot();
+    const metaBase = {
+      threadKey: "env:meta-drop",
+      environmentId: "env",
+      projectId: "proj",
+      ...claude,
+      working: false,
+    };
+    const metaCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, cachedInputTokens: 0, updatedAt: t0 };
+    assert.ok(textContent(root3.mount(Overlay, { ...metaBase, context: metaCtx })).includes("cache ≤5m?"));
+    fakeWall = t0 + 25_000;
+    fakeMono = 25_000;
+    assert.ok(
+      textContent(root3.update({ ...metaBase, context: { ...metaCtx, requestedAt: t0 - 240_000 } })).includes("cache <1m left"),
+    );
+    fakeWall = t0 + 31_000;
+    fakeMono = 31_000;
+    const afterDropMeta = root3.update({ ...metaBase, context: metaCtx });
+    assert.ok(
+      textContent(afterDropMeta).includes("cache <1m left"),
+      `omitting requestedAt on same request must not revert to uncertain: ${textContent(afterDropMeta)}`,
+    );
+
+    // R2 #7: Scripted `input` 499ms after real keydown must NOT extend idle deadline past the real key's timestamp
+    fakeWall = t0 + 40_000;
+    fakeMono = 40_000;
+    globalThis.document.dispatch("keydown", { isTrusted: true, key: "ArrowLeft" });
+    fakeWall = t0 + 40_499;
+    fakeMono = 40_499;
+    globalThis.document.dispatch("input", { isTrusted: true, inputType: "insertText" });
+    fakeWall = t0 + 100_200; // 60.2s after real keydown (40s), only 59.7s after scripted input (40.499s)
+    fakeMono = 100_200;
+    const btn3 = { title: "" };
+    root3.rerender().props.onMouseEnter({ currentTarget: btn3 });
+    assert.ok(btn3.title.includes("paused due to inactivity"), `scripted input 499ms after key must not extend deadline: ${btn3.title}`);
+
+    // R3 #1: Off-screen equal-input request when BOTH snapshots are idle must NOT reuse previous turn's turnStartAt!
+    {
+      let o = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: null }, t0, 0);
+      o = Logic.deriveThreadCacheObservation(o, { ...claude, working: true, context: null }, t0 + 1000, 1000);
+      o = Logic.deriveThreadCacheObservation(
+        o,
+        { ...claude, working: false, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, cachedInputTokens: 0, updatedAt: toIso(t0 + 10_000) } },
+        t0 + 10_000,
+        10_000,
+      );
+      assert.equal(o.turnStartAt, t0 + 1000);
+      // Leave idle, then off-screen second request completes at t0 + 40_000 (started at t0 + 30_000), return at t0 + 310_000
+      const ctx2 = { usedTokens: 9200, inputTokens: 8000, outputTokens: 1200, cachedInputTokens: 0, updatedAt: toIso(t0 + 40_000) };
+      const ret = Logic.deriveThreadCacheObservation({ ...o, stale: true }, { ...claude, working: false, context: ctx2 }, t0 + 310_000, 310_000);
+      assert.equal(ret.turnStartAt, null, "stale off-screen usage change must clear prior turnStartAt");
+      assert.equal(ret.lastRequestStartAt, null);
+      const st = Logic.evaluateCacheState({
+        enabled: true,
+        lang: "en",
+        ...claude,
+        context: ctx2,
+        now: t0 + 310_000,
+        nowMono: 310_000,
+        observedTurnStartAt: ret.turnStartAt,
+        observedRequestStartAt: ret.lastRequestStartAt,
+        clampedContextUpdatedAt: ret.clampedContextUpdatedAt,
+      });
+      assert.equal(st.kind, "uncertain_countdown");
+      assert.equal(st.label, "cache ≤1m?");
+    }
+
+    // R3 #2: Request signature stays stable when requestId+expiresAt stay constant across usage updates, AND expiry-only without updatedAt is non-"none"
+    {
+      const exp = t0 + 5 * minute;
+      const o1 = Logic.deriveThreadCacheObservation(
+        null,
+        { ...claude, working: false, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: toIso(t0), requestId: "same", promptCacheExpiresAt: exp } },
+        t0,
+        0,
+      );
+      const o2 = Logic.deriveThreadCacheObservation(
+        o1,
+        { ...claude, working: false, context: { usedTokens: 9100, inputTokens: 8000, outputTokens: 1100, updatedAt: toIso(t0 + 10_001), requestId: "same", promptCacheExpiresAt: exp } },
+        t0 + 10_001,
+        10_001,
+      );
+      assert.equal(o2.contextSig, o1.contextSig, "same requestId+expiresAt must keep stable contextSig across usage refresh");
+      const oExpOnly = Logic.deriveThreadCacheObservation(
+        null,
+        { ...claude, working: false, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, promptCacheExpiresAt: exp } },
+        t0,
+        0,
+      );
+      assert.notEqual(oExpOnly.contextSig, "none", "expiry-only context without updatedAt must produce a latchable contextSig");
+    }
+
+    // R3 #3: Authoritative 59m expiry keeps stable 60m TTL & anchor across 30m and 5m tier boundaries (zero churn!)
+    {
+      const exactCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: toIso(t0), promptCacheExpiresAt: toIso(t0 + 59 * minute) };
+      const o = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: exactCtx }, t0, 0);
+      for (const dt of [0, 1_739_999, 1_740_000, 3_239_999, 3_240_000]) {
+        const q = Logic.evaluateCacheState({
+          enabled: true,
+          lang: "en",
+          ...claude,
+          context: exactCtx,
+          now: t0 + dt,
+          nowMono: dt,
+          observedAnchorWall: o.anchorObservedWall,
+          observedAnchorMono: o.anchorObservedMono,
+          observedPinnedUpstreamSpanMs: o.pinnedUpstreamSpanMs,
+        });
+        assert.equal(q.ttlMs, 60 * minute, `ttlMs must stay 60m at dt=${dt}`);
+        assert.equal(q.anchorAt, t0 - minute, `anchorAt must stay fixed at dt=${dt}`);
+      }
+      // Normal 5m expiry MUST stay 5m (never inflated to 30m!)
+      const fiveCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: toIso(t0), promptCacheExpiresAt: toIso(t0 + 5 * minute) };
+      const o5 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: fiveCtx }, t0, 0);
+      const q5 = Logic.evaluateCacheState({
+        enabled: true,
+        lang: "en",
+        ...claude,
+        context: fiveCtx,
+        now: t0,
+        nowMono: 0,
+        observedAnchorWall: o5.anchorObservedWall,
+        observedPinnedUpstreamSpanMs: o5.pinnedUpstreamSpanMs,
+      });
+      assert.equal(q5.ttlMs, 5 * minute, "5m expiry must stay 5m, not inflate to 30m");
+      assert.equal(q5.anchorAt, t0);
+    }
+
+    // R3 #4: Authoritative expiry branch retains observedRequestStartAt when subsequent snapshot omits requestedAt
+    {
+      const reqStart = t0 - 4 * minute;
+      const exp = t0 + 17 * minute; // 21m window!
+      const c1 = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: toIso(t0), requestId: "r21", requestedAt: reqStart, promptCacheExpiresAt: exp };
+      const c2 = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: toIso(t0), requestId: "r21", promptCacheExpiresAt: exp };
+      const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: c1 }, t0, 0);
+      const o2 = Logic.deriveThreadCacheObservation(o1, { ...claude, working: false, context: c2 }, t0 + 1000, 1000);
+      const q2 = Logic.evaluateCacheState({
+        enabled: true,
+        lang: "en",
+        ...claude,
+        context: c2,
+        now: t0 + 1000,
+        nowMono: 1000,
+        observedRequestStartAt: o2.lastRequestStartAt,
+        observedUpstreamExpiresAt: o2.lastUpstreamExpiresAt,
+        observedPinnedUpstreamSpanMs: o2.pinnedUpstreamSpanMs,
+        observedAnchorWall: o2.anchorObservedWall,
+      });
+      assert.equal(q2.anchorAt, reqStart);
+      assert.equal(q2.ttlMs, 21 * minute);
+    }
+
+    // R3 #5: Late run-identity-only metadata on unchanged usage updates lastRunProviderInstanceId and triggers Harness switched
+    {
+      const baseCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: toIso(t0) };
+      const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: baseCtx }, t0, 0);
+      const o2 = Logic.deriveThreadCacheObservation(
+        o1,
+        { ...claude, working: false, context: { ...baseCtx, providerInstanceId: "second-claude" } },
+        t0 + 1000,
+        1000,
+      );
+      assert.equal(o2.lastRunProviderInstanceId, "second-claude");
+      const q2 = Logic.evaluateCacheState({
+        enabled: true,
+        lang: "en",
+        ...claude,
+        context: { ...baseCtx, providerInstanceId: "second-claude" },
+        now: t0 + 1000,
+        lastRunModel: o2.lastRunModel,
+        lastRunProviderInstanceId: o2.lastRunProviderInstanceId,
+        lastRunDriver: o2.lastRunDriver,
+      });
+      assert.equal(q2.kind, "model_switched");
+      assert.equal(q2.switchType, "harness");
+    }
+
+    // R4 #1: Post-compaction synthetic usage (both live and stale) clears state without throwing ReferenceError
+    for (const stale of [false, true]) {
+      const prior = {
+        ...Logic.deriveThreadCacheObservation(
+          null,
+          { ...claude, working: false, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: toIso(t0), promptCacheExpiresAt: t0 + 5 * minute } },
+          t0,
+          0,
+        ),
+        stale,
+      };
+      const compactCtx = { compactsAutomatically: true, usedTokens: 1000, inputTokens: null, outputTokens: null, cachedInputTokens: null, totalProcessedTokens: 9000, updatedAt: t0 + 1000 };
+      const after = Logic.deriveThreadCacheObservation(prior, { ...claude, working: false, context: compactCtx }, t0 + 1000, 1000);
+      assert.equal(after.postCompaction, true);
+      assert.equal(after.pinnedUpstreamSpanMs, null);
+    }
+
+    // R4 #2: Fresh off-screen request omitting requestId clears prior lastRequestId so it never inherits old expiry latch
+    {
+      const prior = Logic.deriveThreadCacheObservation(
+        null,
+        { ...claude, working: false, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", requestedAt: t0 } },
+        t0,
+        0,
+      );
+      const freshCtx = { usedTokens: 9200, inputTokens: 8200, outputTokens: 1000, updatedAt: t0 + 7 * minute };
+      const after = Logic.deriveThreadCacheObservation({ ...prior, stale: true }, { ...claude, working: false, context: freshCtx }, t0 + 7 * minute, 7 * minute);
+      assert.equal(after.lastRequestId, null);
+      assert.notEqual(after.contextSig, prior.contextSig);
+    }
+
+    // R4 #3: Same requestId + expiry preserve retained requestedAt across token corrections (live & stale)
+    for (const stale of [false, true]) {
+      const prior = {
+        ...Logic.deriveThreadCacheObservation(
+          null,
+          { ...claude, working: false, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", requestedAt: t0 - 4 * minute, promptCacheExpiresAt: t0 + 17 * minute } },
+          t0,
+          0,
+        ),
+        stale,
+      };
+      const corrected = { usedTokens: 9100, inputTokens: 8100, outputTokens: 1000, updatedAt: t0 + minute, requestId: "A", promptCacheExpiresAt: t0 + 17 * minute };
+      const after = Logic.deriveThreadCacheObservation(prior, { ...claude, working: false, context: corrected }, t0 + minute, minute);
+      assert.equal(after.lastRequestStartAt, t0 - 4 * minute);
+      const st = Logic.evaluateCacheState({
+        enabled: true,
+        lang: "en",
+        ...claude,
+        context: corrected,
+        now: t0 + minute,
+        nowMono: minute,
+        observedRequestStartAt: after.lastRequestStartAt,
+        observedUpstreamExpiresAt: after.lastUpstreamExpiresAt,
+        observedPinnedUpstreamSpanMs: after.pinnedUpstreamSpanMs,
+        observedAnchorWall: after.anchorObservedWall,
+      });
+      assert.equal(st.anchorAt, t0 - 4 * minute);
+      assert.equal(st.ttlMs, 21 * minute);
+    }
+
+    // R4 #4: Late attribution update with unchanged outputTokens===0 and omitted requestedAt preserves reported request start
+    {
+      const first = { usedTokens: 8000, inputTokens: 8000, outputTokens: 0, updatedAt: t0, requestId: "A", requestedAt: t0 - 4 * minute, promptCacheExpiresAt: t0 + 17 * minute };
+      const prior = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: first }, t0, 0);
+      const { requestedAt: _omit, ...withoutStart } = first;
+      const after = Logic.deriveThreadCacheObservation(prior, { ...claude, working: false, context: { ...withoutStart, providerInstanceId: "other-claude" } }, t0 + 1000, 1000);
+      assert.equal(after.lastRunProviderInstanceId, "other-claude");
+      assert.equal(after.lastRequestStartAt, t0 - 4 * minute);
+    }
+
+    // R5 #1: Late requestId on same request (matched by requestedAt/expiresAt) preserves contextSig & expiry latch across rollback (live & stale)
+    for (const stale of [false, true]) {
+      const first = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestedAt: t0, promptCacheExpiresAt: t0 + 5 * minute };
+      const prior = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: first }, t0, 0);
+      const stillSame = { usedTokens: 9050, inputTokens: 8050, outputTokens: 1000, updatedAt: t0 + 1, requestedAt: t0, promptCacheExpiresAt: t0 + 5 * minute, requestId: "A" };
+      const updated = Logic.deriveThreadCacheObservation({ ...prior, stale }, { ...claude, working: false, context: stillSame }, t0 + 2 * minute, 2000);
+      assert.equal(updated.contextSig, prior.contextSig, `late requestId must preserve contextSig (${stale ? "stale" : "live"})`);
+    }
+
+    // R5 #2: Newer authoritative requestedAt with equal tokens drops previous requestId & expiry (live & stale)
+    for (const stale of [false, true]) {
+      const first = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestedAt: t0, requestId: "A", promptCacheExpiresAt: t0 + 5 * minute };
+      const prior = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: first }, t0, 0);
+      const second = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 + 7 * minute, requestedAt: t0 + 6 * minute };
+      const next = Logic.deriveThreadCacheObservation({ ...prior, stale }, { ...claude, working: false, context: second }, t0 + 7 * minute, 7 * minute);
+      assert.equal(next.lastRequestStartAt, t0 + 6 * minute);
+      assert.equal(next.lastRequestId, null);
+      assert.equal(next.lastUpstreamExpiresAt, null);
+      assert.notEqual(next.contextSig, prior.contextSig);
+    }
+
+    // R6 #1a: Same authoritative requestedAt preserves contextSig, start, and expiry across wall-clock rollback before request start (live & stale)
+    for (const stale of [false, true]) {
+      const first = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestedAt: t0, promptCacheExpiresAt: t0 + 5 * minute };
+      const prior = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: first }, t0, 0);
+      const laterSame = { usedTokens: 9050, inputTokens: 8050, outputTokens: 1000, updatedAt: t0 + 1, requestedAt: t0, promptCacheExpiresAt: t0 + 5 * minute, requestId: "A" };
+      const next = Logic.deriveThreadCacheObservation({ ...prior, stale }, { ...claude, working: false, context: laterSame }, t0 - minute, 2000);
+      assert.equal(next.contextSig, prior.contextSig, `rollback before requestedAt must keep contextSig (${stale ? "stale" : "live"})`);
+      assert.equal(next.lastRequestStartAt, t0, "rollback must not re-clamp retained start backward");
+      assert.equal(next.lastRequestId, "A");
+    }
+
+    // R6 #1b: Two different future requestedAt values at the same local wall time are distinct and clear old metadata (live & stale)
+    for (const stale of [false, true]) {
+      const prior = Logic.deriveThreadCacheObservation(
+        null,
+        { ...claude, working: false, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestedAt: t0 + 3 * minute, requestId: "A", promptCacheExpiresAt: t0 + 8 * minute } },
+        t0,
+        0,
+      );
+      const second = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestedAt: t0 + 4 * minute };
+      const next = Logic.deriveThreadCacheObservation({ ...prior, stale }, { ...claude, working: false, context: second }, t0, 1000);
+      assert.equal(next.lastRequestId, null);
+      assert.equal(next.lastUpstreamExpiresAt, null);
+      assert.equal(next.pinnedUpstreamSpanMs, null);
+      assert.notEqual(next.contextSig, prior.contextSig);
+    }
+
+    // R6 #2: Reused messageId with a distinct authoritative requestedAt yields a distinct contextSig and fresh window (live & stale)
+    for (const stale of [false, true]) {
+      const first = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestedAt: t0, messageId: "msg" };
+      const prior = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: first }, t0, 0);
+      const second = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 + 7 * minute, requestedAt: t0 + 6 * minute, messageId: "msg" };
+      const next = Logic.deriveThreadCacheObservation({ ...prior, stale }, { ...claude, working: false, context: second }, t0 + 7 * minute, 2000);
+      assert.equal(next.lastRequestStartAt, t0 + 6 * minute);
+      assert.notEqual(next.contextSig, prior.contextSig);
+    }
+
+    // R6 #3: Late ID-only update is captured and keeps identity when a subsequent snapshot omits timestamps (live & stale)
+    for (const stale of [false, true]) {
+      const first = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestedAt: t0, promptCacheExpiresAt: t0 + 5 * minute };
+      const prior = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: first }, t0, 0);
+      const withId = Logic.deriveThreadCacheObservation({ ...prior, stale }, { ...claude, working: false, context: { ...first, requestId: "A" } }, t0 + 2 * minute, 2000);
+      assert.equal(withId.lastRequestId, "A");
+      assert.equal(withId.contextSig, prior.contextSig);
+      const followUp = { usedTokens: 9050, inputTokens: 8050, outputTokens: 1000, updatedAt: t0 + 1, requestId: "A" };
+      const next = Logic.deriveThreadCacheObservation(withId, { ...claude, working: false, context: followUp }, t0 + 2 * minute + 1000, 3000);
+      assert.equal(next.contextSig, prior.contextSig);
+      assert.equal(next.lastRequestStartAt, t0);
+    }
+
+    // R6 extra: Idle->idle update with changed updatedAt and unmatched newly appearing expiry starts a fresh request
+    {
+      let o = Logic.deriveThreadCacheObservation(null, { ...claude, working: true, context: { usedTokens: 8000, inputTokens: 8000, outputTokens: 0, updatedAt: t0 } }, t0, 0);
+      o = Logic.deriveThreadCacheObservation(o, { ...claude, working: false, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 + 5000 } }, t0 + 5000, 5000);
+      const next = Logic.deriveThreadCacheObservation(
+        o,
+        { ...claude, working: false, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 + 7 * minute, promptCacheExpiresAt: t0 + 12 * minute } },
+        t0 + 7 * minute,
+        7 * minute,
+      );
+      assert.equal(next.lastRequestStartAt, null);
+      assert.equal(next.lastUpstreamExpiresAt, t0 + 12 * minute);
+      assert.notEqual(next.contextSig, o.contextSig);
+    }
+
+    // R7 #1: Deadline-aware expiry latch lets a higher TTL override or late authoritative promptCacheExpiresAt supersede an expired 5m default
+    {
+      const baseCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", requestedAt: t0 };
+      const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: baseCtx }, t0, 0);
+      const stExpired = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: baseCtx, now: t0 + 6 * minute, nowMono: 6 * minute,
+        observedRequestStartAt: o1.lastRequestStartAt, observedAnchorWall: o1.anchorObservedWall, observedAnchorMono: o1.anchorObservedMono,
+      });
+      assert.equal(stExpired.tone, "expired");
+      assert.equal(stExpired.expiresAt, t0 + 5 * minute);
+
+      // 1a. Same deadline after wall-clock rollback stays expired via latchedExpiredAt
+      const stRollback = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: baseCtx, now: t0 + 2 * minute, nowMono: 2000,
+        observedRequestStartAt: o1.lastRequestStartAt, observedAnchorWall: o1.anchorObservedWall,
+        latchedExpiredAt: stExpired.expiresAt, highWaterNow: t0 + 6 * minute,
+      });
+      assert.equal(stRollback.tone, "expired");
+
+      // 1b. User increases harness TTL override to 60m -> supersedes 5m latch
+      const stOverride = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: baseCtx, now: t0 + 6 * minute, nowMono: 6 * minute,
+        observedRequestStartAt: o1.lastRequestStartAt, observedAnchorWall: o1.anchorObservedWall,
+        latchedExpiredAt: stExpired.expiresAt, highWaterNow: t0 + 6 * minute,
+        overrides: { claudeAgent: 60 },
+      });
+      assert.equal(stOverride.tone, "warm");
+      assert.equal(stOverride.expiresAt, t0 + 60 * minute);
+
+      // 1c. Late authoritative promptCacheExpiresAt = t0 + 60m on same request -> supersedes 5m latch
+      const o2 = Logic.deriveThreadCacheObservation(o1, { ...claude, working: false, context: { ...baseCtx, promptCacheExpiresAt: t0 + 60 * minute } }, t0 + 6 * minute, 6 * minute);
+      const stReported = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: { ...baseCtx, promptCacheExpiresAt: t0 + 60 * minute },
+        now: t0 + 6 * minute, nowMono: 6 * minute,
+        observedRequestStartAt: o2.lastRequestStartAt, observedUpstreamExpiresAt: o2.lastUpstreamExpiresAt,
+        observedPinnedUpstreamSpanMs: o2.pinnedUpstreamSpanMs, observedAnchorWall: o2.anchorObservedWall,
+        latchedExpiredAt: stExpired.expiresAt, highWaterNow: t0 + 6 * minute,
+      });
+      assert.equal(stReported.tone, "warm");
+      assert.equal(stReported.expiresAt, t0 + 60 * minute);
+    }
+
+    // R7 #2: Future requestedAt stays pinned to its original observed local wall time across rerenders (live & stale)
+    for (const stale of [false, true]) {
+      const ctx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", requestedAt: t0 + 10 * minute };
+      const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: ctx }, t0, 0);
+      const st1 = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: ctx, now: t0, nowMono: 0,
+        observedRequestStartAt: o1.lastRequestStartAt, observedAnchorWall: o1.anchorObservedWall, observedAnchorMono: o1.anchorObservedMono,
+      });
+      assert.equal(st1.expiresAt, t0 + 5 * minute);
+      const o2 = Logic.deriveThreadCacheObservation({ ...o1, stale }, { ...claude, working: false, context: ctx }, t0 + 2 * minute, 2 * minute);
+      const st2 = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: ctx, now: t0 + 2 * minute, nowMono: 2 * minute,
+        observedRequestStartAt: o2.lastRequestStartAt, observedAnchorWall: o2.anchorObservedWall, observedAnchorMono: o2.anchorObservedMono,
+      });
+      assert.equal(st2.expiresAt, t0 + 5 * minute, `future requestedAt deadline must not drift (${stale ? "stale" : "live"})`);
+    }
+
+    // R7 #3: Timestamp-omitted follow-up (no updatedAt, no requestedAt) still renders valid countdown from retained observedRequestStartAt (live & stale)
+    for (const stale of [false, true]) {
+      const first = { requestId: "A", requestedAt: t0, inputTokens: 8000, usedTokens: 9000 };
+      const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: first }, t0, 0);
+      const follow = { requestId: "A", inputTokens: 8000, usedTokens: 9000 };
+      const o2 = Logic.deriveThreadCacheObservation({ ...o1, stale }, { ...claude, working: false, context: follow }, t0 + minute, minute);
+      const st = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: follow, now: t0 + minute, nowMono: minute,
+        observedRequestStartAt: o2.lastRequestStartAt, observedAnchorWall: o2.anchorObservedWall, observedAnchorMono: o2.anchorObservedMono,
+      });
+      assert.equal(st.visible, true);
+      assert.equal(st.kind, "countdown");
+      assert.equal(st.anchorAt, t0);
+      assert.equal(st.expiresAt, t0 + 5 * minute);
+    }
+
+    // R7 #4: Distinct idle request with new requestId and changed updatedAt clears prior turnStartAt/turnEndAt on live path too
+    {
+      let o = Logic.deriveThreadCacheObservation(null, { ...claude, working: true, context: null }, t0, 0);
+      o = Logic.deriveThreadCacheObservation(o, { ...claude, working: true, context: { usedTokens: 8000, inputTokens: 8000, outputTokens: 0, updatedAt: t0 + 1000 } }, t0 + 1000, 1000);
+      o = Logic.deriveThreadCacheObservation(o, { ...claude, working: false, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 + 5000 } }, t0 + 5000, 5000);
+      const next = Logic.deriveThreadCacheObservation(
+        o,
+        { ...claude, working: false, context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 + 20000, requestId: "B" } },
+        t0 + 20000,
+        20000,
+      );
+      assert.equal(next.turnStartAt, null);
+      assert.equal(next.turnEndAt, null);
+      assert.equal(next.lastRequestStartAt, null);
+      const st = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude,
+        context: { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 + 20000, requestId: "B" },
+        now: t0 + 20000, nowMono: 20000,
+        observedTurnStartAt: next.turnStartAt, observedTurnEndAt: next.turnEndAt, observedRequestStartAt: next.lastRequestStartAt,
+      });
+      assert.equal(st.kind, "uncertain_countdown");
+    }
+
+    // R7 #5: Provider-reported absolute promptCacheExpiresAt drives a countdown even on default best-effort models like Gemini
+    {
+      const gemini = { driver: "gemini", providerInstanceId: "gemini", model: "gemini-2.5-pro" };
+      const ctx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestedAt: t0, promptCacheExpiresAt: t0 + 5 * minute };
+      const stWarm = Logic.evaluateCacheState({ enabled: true, lang: "en", ...gemini, context: ctx, now: t0, nowMono: 0 });
+      assert.equal(stWarm.visible, true);
+      assert.equal(stWarm.mode, "countdown");
+      assert.equal(stWarm.kind, "countdown");
+      assert.equal(stWarm.policy.basis, "reported");
+      assert.equal(stWarm.expiresAt, t0 + 5 * minute);
+      const stExp = Logic.evaluateCacheState({ enabled: true, lang: "en", ...gemini, context: ctx, now: t0 + 6 * minute, nowMono: 6 * minute });
+      assert.equal(stExp.tone, "expired");
+      // Explicit user "off" override still wins over provider-reported expiry
+      const stOff = Logic.evaluateCacheState({ enabled: true, lang: "en", ...gemini, context: ctx, now: t0, nowMono: 0, overrides: { gemini: "off" } });
+      assert.equal(stOff.visible, false);
+      assert.equal(stOff.reason, "policy_off");
+    }
+
+    // R8 #1: Earlier authoritative expiry correction on same request preserves contextSig, high-water mark, and expiry latch (live & stale)
+    for (const stale of [false, true]) {
+      const first = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", requestedAt: t0, promptCacheExpiresAt: t0 + 5 * minute };
+      const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: first }, t0, 0);
+      const correctedEarlier = { ...first, promptCacheExpiresAt: t0 + 4 * minute };
+      const o2 = Logic.deriveThreadCacheObservation({ ...o1, stale }, { ...claude, working: false, context: correctedEarlier }, t0 + minute, 2000);
+      assert.equal(o2.contextSig, o1.contextSig, `earlier expiry correction must keep contextSig (${stale ? "stale" : "live"})`);
+      const st = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: correctedEarlier, now: t0 + minute, nowMono: 2000,
+        observedRequestStartAt: o2.lastRequestStartAt, observedUpstreamExpiresAt: o2.lastUpstreamExpiresAt,
+        observedPinnedUpstreamSpanMs: o2.pinnedUpstreamSpanMs, observedAnchorWall: o2.anchorObservedWall,
+        latchedExpiredAt: t0 + 5 * minute, highWaterNow: t0 + 6 * minute,
+      });
+      assert.equal(st.tone, "expired");
+    }
+
+    // R8 #2: Dropping a late future requestedAt keeps the exact same pinned deadline (live & stale)
+    for (const stale of [false, true]) {
+      const base = { requestId: "A", inputTokens: 8000, usedTokens: 9000 };
+      const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: base }, t0, 0);
+      const o2 = Logic.deriveThreadCacheObservation(o1, { ...claude, working: false, context: { ...base, requestedAt: t0 + 10 * minute } }, t0 + 2 * minute, 2 * minute);
+      assert.equal(o2.lastRequestStartAt, t0);
+      const o3 = Logic.deriveThreadCacheObservation({ ...o2, stale }, { ...claude, working: false, context: base }, t0 + 3 * minute, 3 * minute);
+      const st = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: base, now: t0 + 3 * minute, nowMono: 3 * minute,
+        observedRequestStartAt: o3.lastRequestStartAt, observedAnchorWall: o3.anchorObservedWall, observedAnchorMono: o3.anchorObservedMono,
+      });
+      assert.equal(st.anchorAt, t0);
+      assert.equal(st.expiresAt, t0 + 5 * minute);
+    }
+
+    // R8 #3: Reported promptCacheTtlMs survives partial snapshots of the same request and clears on distinct requests (live & stale)
+    for (const stale of [false, true]) {
+      const base = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", requestedAt: t0 };
+      const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: { ...base, promptCacheTtlMs: 60 * minute } }, t0, 0);
+      assert.equal(o1.lastUpstreamTtlMs, 60 * minute);
+      const oSame = Logic.deriveThreadCacheObservation({ ...o1, stale }, { ...claude, working: false, context: base }, t0 + 6 * minute, 6 * minute);
+      assert.equal(oSame.lastUpstreamTtlMs, 60 * minute);
+      const stSame = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: base, now: t0 + 6 * minute, nowMono: 6 * minute,
+        observedRequestStartAt: oSame.lastRequestStartAt, observedUpstreamTtlMs: oSame.lastUpstreamTtlMs,
+        observedAnchorWall: oSame.anchorObservedWall,
+      });
+      assert.equal(stSame.ttlMs, 60 * minute);
+      assert.equal(stSame.tone, "warm");
+
+      const nextCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 + 6 * minute, requestId: "B", requestedAt: t0 + 6 * minute };
+      const oNew = Logic.deriveThreadCacheObservation({ ...o1, stale }, { ...claude, working: false, context: nextCtx }, t0 + 6 * minute, 6 * minute);
+      assert.equal(oNew.lastUpstreamTtlMs, null);
+      const stNew = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: nextCtx, now: t0 + 6 * minute, nowMono: 6 * minute,
+        observedRequestStartAt: oNew.lastRequestStartAt, observedUpstreamTtlMs: oNew.lastUpstreamTtlMs,
+        observedAnchorWall: oNew.anchorObservedWall,
+      });
+      assert.equal(stNew.ttlMs, 5 * minute);
+    }
+
+    // R9 #1: Same requestId with later-but-already-elapsed expiry keeps contextSig & high-water mark and stays expired (live & stale)
+    for (const stale of [false, true]) {
+      const first = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", promptCacheExpiresAt: t0 + 5 * minute };
+      const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: first }, t0, 0);
+      const corrected = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", promptCacheExpiresAt: t0 + 6 * minute };
+      const o2 = Logic.deriveThreadCacheObservation({ ...o1, stale }, { ...claude, working: false, context: corrected }, t0 + minute, 2000);
+      assert.equal(o2.contextSig, o1.contextSig, `same-ID expiry correction must keep contextSig (${stale ? "stale" : "live"})`);
+      const st = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: corrected, now: t0 + minute, nowMono: 2000,
+        observedUpstreamExpiresAt: o2.lastUpstreamExpiresAt, observedPinnedUpstreamSpanMs: o2.pinnedUpstreamSpanMs,
+        observedAnchorWall: o2.anchorObservedWall, latchedExpiredAt: t0 + 5 * minute, highWaterNow: t0 + 7 * minute,
+      });
+      assert.equal(st.tone, "expired");
+    }
+
+    // R9 #2: First real request after empty (context:null) mount does not clamp requestedAt against empty overlay's anchorObservedWall (live & stale)
+    for (const stale of [false, true]) {
+      const oEmpty = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: null }, t0, 0);
+      const base = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 + 10 * minute, requestId: "A" };
+      const oFirst = Logic.deriveThreadCacheObservation(oEmpty, { ...claude, working: false, context: { ...base, requestedAt: t0 + 9 * minute } }, t0 + 10 * minute, 10 * minute);
+      assert.equal(oFirst.lastRequestStartAt, t0 + 9 * minute);
+      assert.equal(oFirst.anchorObservedWall, t0 + 10 * minute);
+      const oNext = Logic.deriveThreadCacheObservation({ ...oFirst, stale }, { ...claude, working: false, context: base }, t0 + 11 * minute, 11 * minute);
+      const st = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: base, now: t0 + 11 * minute, nowMono: 11 * minute,
+        observedRequestStartAt: oNext.lastRequestStartAt, observedUpstreamReqStart: oNext.lastUpstreamReqStart,
+        observedAnchorWall: oNext.anchorObservedWall,
+      });
+      assert.equal(st.anchorAt, t0 + 9 * minute);
+      assert.equal(st.expiresAt, t0 + 14 * minute);
+      assert.equal(st.tone, "warm");
+    }
+
+    // R9 #3: Retained authoritative requestedAt takes precedence over durationMs and older updatedAt when omitted (live & stale)
+    for (const stale of [false, true]) {
+      for (const base of [
+        { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", durationMs: 30000 },
+        { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 - minute, requestId: "A" },
+      ]) {
+        const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: base }, t0, 0);
+        const o2 = Logic.deriveThreadCacheObservation(o1, { ...claude, working: false, context: { ...base, requestedAt: t0 + 10 * minute } }, t0 + 2 * minute, 2 * minute);
+        const o3 = Logic.deriveThreadCacheObservation({ ...o2, stale }, { ...claude, working: false, context: base }, t0 + 3 * minute, 3 * minute);
+        const st = Logic.evaluateCacheState({
+          enabled: true, lang: "en", ...claude, context: base, now: t0 + 3 * minute, nowMono: 3 * minute,
+          observedRequestStartAt: o3.lastRequestStartAt, observedUpstreamReqStart: o3.lastUpstreamReqStart,
+          observedAnchorWall: o3.anchorObservedWall,
+        });
+        assert.equal(st.anchorAt, t0);
+        assert.equal(st.expiresAt, t0 + 5 * minute);
+        assert.equal(st.kind, "countdown");
+      }
+    }
+
+    // R9 #4: Stale remount into working:true with old request's unchanged context clears old TTL/ID/start before new turn completes
+    {
+      const oldCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", requestedAt: t0, promptCache: { ttlMs: 60 * minute } };
+      const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: oldCtx }, t0, 0);
+      const o2 = Logic.deriveThreadCacheObservation({ ...o1, stale: true }, { ...claude, working: true, context: oldCtx }, t0 + 6 * minute, 6 * minute);
+      assert.equal(o2.lastUpstreamTtlMs, null);
+      assert.equal(o2.lastRequestId, null);
+      assert.equal(o2.lastRequestStartAt, null);
+      const newCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 + 7 * minute };
+      const o3 = Logic.deriveThreadCacheObservation(o2, { ...claude, working: false, context: newCtx }, t0 + 7 * minute, 7 * minute);
+      assert.equal(o3.lastUpstreamTtlMs, null);
+      const st = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: newCtx, now: t0 + 7 * minute, nowMono: 7 * minute,
+        observedRequestStartAt: o3.lastRequestStartAt, observedUpstreamReqStart: o3.lastUpstreamReqStart,
+        observedUpstreamTtlMs: o3.lastUpstreamTtlMs, observedAnchorWall: o3.anchorObservedWall,
+      });
+      assert.equal(st.ttlMs, 5 * minute);
+    }
+
+    // R10 #1: Second working snapshot touching only usedTokens on old request's context never restores old TTL/start/ID (live & stale)
+    for (const stale of [false, true]) {
+      const oldCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", requestedAt: t0, promptCacheTtlMs: 60 * minute };
+      const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: oldCtx }, t0, 0);
+      const o2 = Logic.deriveThreadCacheObservation({ ...o1, stale }, { ...claude, working: true, context: oldCtx }, t0 + 6 * minute, 6 * minute);
+      const o3 = Logic.deriveThreadCacheObservation(o2, { ...claude, working: true, context: { ...oldCtx, usedTokens: 9001 } }, t0 + 6 * minute + 500, 6 * minute + 500);
+      assert.equal(o3.lastUpstreamTtlMs, null);
+      assert.equal(o3.lastRequestId, null);
+      assert.equal(o3.lastRequestStartAt, null);
+      const newCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 + 7 * minute };
+      const o4 = Logic.deriveThreadCacheObservation(o3, { ...claude, working: false, context: newCtx }, t0 + 7 * minute, 7 * minute);
+      assert.equal(o4.lastUpstreamTtlMs, null);
+      assert.equal(o4.lastRequestId, null);
+      const st = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: newCtx, now: t0 + 7 * minute, nowMono: 7 * minute,
+        observedRequestStartAt: o4.lastRequestStartAt, observedUpstreamReqStart: o4.lastUpstreamReqStart,
+        observedUpstreamTtlMs: o4.lastUpstreamTtlMs, observedAnchorWall: o4.anchorObservedWall,
+      });
+      assert.equal(st.ttlMs, 5 * minute, `second working snapshot must not restore old 1h TTL (${stale ? "stale" : "live"})`);
+    }
+
+    // R10 #3: Omitting a skewed requestedAt (> expiresAt) keeps the exact same reported TTL window (live & stale)
+    for (const stale of [false, true]) {
+      const base = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", promptCacheExpiresAt: t0 + 20 * minute };
+      const withSkew = { ...base, requestedAt: t0 + 30 * minute };
+      const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: withSkew }, t0, 0);
+      const st1 = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: withSkew, now: t0, nowMono: 0,
+        observedRequestStartAt: o1.lastRequestStartAt, observedUpstreamReqStart: o1.lastUpstreamReqStart,
+        observedUpstreamExpiresAt: o1.lastUpstreamExpiresAt, observedPinnedUpstreamSpanMs: o1.pinnedUpstreamSpanMs,
+        observedAnchorWall: o1.anchorObservedWall,
+      });
+      const o2 = Logic.deriveThreadCacheObservation({ ...o1, stale }, { ...claude, working: false, context: base }, t0 + minute, minute);
+      const st2 = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: base, now: t0 + minute, nowMono: minute,
+        observedRequestStartAt: o2.lastRequestStartAt, observedUpstreamReqStart: o2.lastUpstreamReqStart,
+        observedUpstreamExpiresAt: o2.lastUpstreamExpiresAt, observedPinnedUpstreamSpanMs: o2.pinnedUpstreamSpanMs,
+        observedAnchorWall: o2.anchorObservedWall,
+      });
+      assert.equal(st1.ttlMs, 30 * minute);
+      assert.equal(st2.ttlMs, st1.ttlMs, `omitting skewed requestedAt must not change TTL (${stale ? "stale" : "live"})`);
+      assert.equal(st2.expiresAt, st1.expiresAt);
+    }
+
+    // R11 #1: Working turn receiving A -> null -> A or same-ID output correction on A never restores A's 1h TTL (live & stale)
+    for (const stale of [false, true]) {
+      const oldCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", requestedAt: t0, promptCacheTtlMs: 60 * minute };
+      // 1a. A -> null -> A
+      {
+        const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: oldCtx }, t0, 0);
+        const o2 = Logic.deriveThreadCacheObservation({ ...o1, stale }, { ...claude, working: true, context: oldCtx }, t0 + 6 * minute, 6 * minute);
+        const o3 = Logic.deriveThreadCacheObservation(o2, { ...claude, working: true, context: null }, t0 + 6 * minute + 200, 6 * minute + 200);
+        const o4 = Logic.deriveThreadCacheObservation(o3, { ...claude, working: true, context: oldCtx }, t0 + 6 * minute + 400, 6 * minute + 400);
+        assert.equal(o4.lastUpstreamTtlMs, null);
+        const newCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 + 7 * minute };
+        const o5 = Logic.deriveThreadCacheObservation(o4, { ...claude, working: false, context: newCtx }, t0 + 7 * minute, 7 * minute);
+        assert.equal(o5.lastUpstreamTtlMs, null);
+      }
+      // 1b. Same-ID output correction on A while working
+      {
+        const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: oldCtx }, t0, 0);
+        const o2 = Logic.deriveThreadCacheObservation({ ...o1, stale }, { ...claude, working: true, context: oldCtx }, t0 + 6 * minute, 6 * minute);
+        const o3 = Logic.deriveThreadCacheObservation(o2, { ...claude, working: true, context: { ...oldCtx, outputTokens: 1005 } }, t0 + 6 * minute + 200, 6 * minute + 200);
+        assert.equal(o3.lastUpstreamTtlMs, null);
+        const newCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 + 7 * minute };
+        const o4 = Logic.deriveThreadCacheObservation(o3, { ...claude, working: false, context: newCtx }, t0 + 7 * minute, 7 * minute);
+        assert.equal(o4.lastUpstreamTtlMs, null);
+      }
+    }
+
+    // R11 #2: New working request B with ID/requestedAt/TTL and equal tokens (no updatedAt) after no-ID A is NOT discarded (live & stale)
+    for (const stale of [false, true]) {
+      const aCtx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0 };
+      const o1 = Logic.deriveThreadCacheObservation(null, { ...claude, working: false, context: aCtx }, t0, 0);
+      const bWorking = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, requestId: "B", requestedAt: t0 + 6 * minute, promptCacheTtlMs: 17 * minute };
+      const o2 = Logic.deriveThreadCacheObservation({ ...o1, stale }, { ...claude, working: true, context: bWorking }, t0 + 6 * minute, 6 * minute);
+      assert.equal(o2.lastUpstreamTtlMs, 17 * minute);
+      assert.equal(o2.lastRequestId, "B");
+      assert.equal(o2.lastRequestStartAt, t0 + 6 * minute);
+      const bDone = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000 };
+      const o3 = Logic.deriveThreadCacheObservation(o2, { ...claude, working: false, context: bDone }, t0 + 6 * minute + 5000, 6 * minute + 5000);
+      assert.equal(o3.lastUpstreamTtlMs, 17 * minute);
+      const st = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: bDone, now: t0 + 6 * minute + 5000, nowMono: 6 * minute + 5000,
+        observedRequestStartAt: o3.lastRequestStartAt, observedUpstreamReqStart: o3.lastUpstreamReqStart,
+        observedUpstreamTtlMs: o3.lastUpstreamTtlMs, observedAnchorWall: o3.anchorObservedWall,
+      });
+      assert.equal(st.ttlMs, 17 * minute);
+    }
+
+    // R11 #3: High-water wall clock advances monotonically after rollback so tooltip matches pill expiry
+    {
+      const ctx = { usedTokens: 9000, inputTokens: 8000, outputTokens: 1000, updatedAt: t0, requestId: "A", promptCacheExpiresAt: t0 + 181500 };
+      const stAfterJumpAndRollback = Logic.evaluateCacheState({
+        enabled: true, lang: "en", ...claude, context: ctx,
+        now: t0 + 2000, nowMono: 2100,
+        observedAnchorWall: t0, observedAnchorMono: 0,
+        highWaterNow: t0 + 180000, highWaterMono: 100,
+      });
+      assert.equal(stAfterJumpAndRollback.effectiveNow, t0 + 182000);
+      assert.equal(stAfterJumpAndRollback.tone, "expired");
+    }
+
+    root3.unmount();
+    dispose();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    Date.now = origDateNow;
+    performance.now = origPerfNow;
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Runner
