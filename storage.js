@@ -1435,7 +1435,38 @@ const ScreenTimeStorage = ((Logic) => {
         if (threadModelSum > ms) {
           threadModels = {};
         }
-        Logic.safeSetOwn(threads, k, { ms, visits, firstAt, lastAt, models: threadModels });
+        let threadHourly = {};
+        let threadHourlySum = 0;
+        if (entry.hourly && typeof entry.hourly === "object" && !Array.isArray(entry.hourly)) {
+          for (const [hKey, hMs] of Object.entries(entry.hourly)) {
+            const cleanKey = typeof hKey === "string" ? hKey.trim() : "";
+            const hNum = cleanKey ? Number(cleanKey) : NaN;
+            if (
+              Number.isInteger(hNum) &&
+              hNum >= 0 &&
+              hNum < 24 &&
+              String(hNum) === cleanKey &&
+              Number.isFinite(hMs)
+            ) {
+              const rounded = Math.round(hMs);
+              if (rounded > 0) {
+                Logic.safeAddCount(threadHourly, cleanKey, rounded);
+                threadHourlySum += rounded;
+              }
+            }
+          }
+        }
+        if (threadHourlySum > ms) {
+          threadHourly = {};
+        }
+        Logic.safeSetOwn(threads, k, {
+          ms,
+          visits,
+          firstAt,
+          lastAt,
+          models: threadModels,
+          hourly: threadHourly,
+        });
         threadSum += ms;
       }
     }
@@ -1781,6 +1812,28 @@ const ScreenTimeStorage = ((Logic) => {
           }
         }
 
+        let mergedHourly = {};
+        let mergedHourlySum = 0;
+        if (toEntry && toEntry.hourly) {
+          for (const [hKey, hMs] of Object.entries(toEntry.hourly)) {
+            if (hMs > 0) {
+              Logic.safeAddCount(mergedHourly, hKey, hMs);
+              mergedHourlySum += hMs;
+            }
+          }
+        }
+        if (fromEntry.hourly) {
+          for (const [hKey, hMs] of Object.entries(fromEntry.hourly)) {
+            if (hMs > 0) {
+              Logic.safeAddCount(mergedHourly, hKey, hMs);
+              mergedHourlySum += hMs;
+            }
+          }
+        }
+        if (mergedHourlySum > mergedMs) {
+          mergedHourly = {};
+        }
+
         const nextThreads = {};
         for (const [k, entry] of Object.entries(bucket.threads)) {
           if (k === fromKey || k === toKey) continue;
@@ -1792,6 +1845,7 @@ const ScreenTimeStorage = ((Logic) => {
           firstAt: mergedFirstAt,
           lastAt: mergedLastAt,
           models: mergedModels,
+          hourly: mergedHourly,
         });
 
         const nextBucket = {

@@ -584,6 +584,20 @@ const ScreenTimeUI = ((Logic, Storage) => {
     // a selection still waiting on its confirm dialog is abandoned once a newer one is made.
     let retentionReqSeq = 0;
 
+    // Stable fallback components hoisted outside render so fallback mounts never remount children or drop focus
+    const FallbackSection = ({ title, children }) =>
+      h("section", { className: "t3x-st-fallback-section" }, h("h3", null, title), children);
+    const FallbackRow = ({ title, description, control }) =>
+      h(
+        "div",
+        { className: "t3x-st-fallback-row" },
+        h("div", null, h("div", null, title), description ? h("small", null, description) : null),
+        control,
+      );
+    const FallbackBadge = ({ children }) => h("span", { className: "t3x-st-badge" }, children);
+    const FallbackButton = ({ onClick, disabled, children }) =>
+      h("button", { type: "button", onClick, disabled }, children);
+
     return function ScreenTimeSettings({ ui }) {
       const { lang, t } = useLangAndTranslator();
       const storeVersion = React.useSyncExternalStore(controller.subscribe, controller.getVersion);
@@ -591,10 +605,127 @@ const ScreenTimeUI = ((Logic, Storage) => {
       const liveThreads = useThreadsHook({ allEnvironments: true });
       const liveProjects = useProjectsHook({ allEnvironments: true });
 
-      const [range, setRange] = React.useState("7d");
+      const [granularity, setGranularity] = React.useState("week");
+      const [anchorDay, setAnchorDay] = React.useState(null);
+      const [soloKey, setSoloKey] = React.useState(null);
+      const [hoveredColIdx, setHoveredColIdx] = React.useState(null);
+      const [hoveredSeriesKey, setHoveredSeriesKey] = React.useState(null);
+      const [focusedColIdx, setFocusedColIdx] = React.useState(-1);
       const [groupBy, setGroupBy] = React.useState("threads");
       const [fallbackExport, setFallbackExport] = React.useState(null);
       const [localRev, setLocalRev] = React.useState(0);
+      const colBtnRefs = React.useRef([]);
+      const granBtnRefs = React.useRef([]);
+      const rootElRef = React.useRef(null);
+      const overviewCardRef = React.useRef(null);
+      const breakdownSectionRef = React.useRef(null);
+      const confirmOpenCountRef = React.useRef(0);
+
+      // Sample wall clock OUTSIDE useMemo so midnight / hour boundaries refresh cleanly on every render
+      const nowWall = Date.now();
+      const todayKey = Logic.localDayKey(nowWall);
+      const currentHour = new Date(nowWall).getHours();
+      const clockRef = React.useRef({ todayKey, currentHour });
+      clockRef.current = { todayKey, currentHour };
+
+      // Zero-timer clock refresh on window focus / tab visibility return (handles overnight Settings)
+      React.useEffect(() => {
+        if (typeof window === "undefined" || typeof document === "undefined") return undefined;
+        const syncClock = () => {
+          const nw = Date.now();
+          const nextDay = Logic.localDayKey(nw);
+          const nextHour = new Date(nw).getHours();
+          if (nextDay !== clockRef.current.todayKey || nextHour !== clockRef.current.currentHour) {
+            setLocalRev((r) => r + 1);
+          }
+        };
+        const onVis = () => {
+          if (document.visibilityState === "visible") syncClock();
+        };
+        window.addEventListener("focus", syncClock);
+        document.addEventListener("visibilitychange", onVis);
+        return () => {
+          window.removeEventListener("focus", syncClock);
+          document.removeEventListener("visibilitychange", onVis);
+        };
+      }, []);
+
+      const isPopupVisible = (el) => {
+        if (!el) return false;
+        if (el.hidden === true) return false;
+        if (typeof el.getAttribute === "function") {
+          if (el.getAttribute("aria-hidden") === "true") return false;
+          if (el.getAttribute("data-state") === "closed") return false;
+        }
+        if (typeof el.hasAttribute === "function") {
+          if (el.hasAttribute("hidden") || el.hasAttribute("data-closed") || el.hasAttribute("inert")) {
+            return false;
+          }
+        }
+        if (
+          typeof window !== "undefined" &&
+          typeof window.getComputedStyle === "function" &&
+          typeof Element !== "undefined" &&
+          el instanceof Element
+        ) {
+          const cs = window.getComputedStyle(el);
+          if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+        }
+        if (typeof el.getBoundingClientRect === "function") {
+          const r = el.getBoundingClientRect();
+          if (r && r.width === 0 && r.height === 0) return false;
+        }
+        return true;
+      };
+
+      const shouldYieldEscape = (target) => {
+        if (confirmOpenCountRef.current > 0) return true;
+        if (
+          target &&
+          typeof target.closest === "function" &&
+          target.closest('select, [aria-expanded="true"], [role="listbox"], [role="menu"]')
+        ) {
+          return true;
+        }
+        if (typeof document !== "undefined") {
+          const sel = '[role="listbox"], [role="alertdialog"], [role="menu"]';
+          if (typeof document.querySelectorAll === "function") {
+            const popups = document.querySelectorAll(sel);
+            for (let i = 0; i < popups.length; i += 1) {
+              if (isPopupVisible(popups[i])) return true;
+            }
+          } else if (typeof document.querySelector === "function") {
+            if (isPopupVisible(document.querySelector(sel))) return true;
+          }
+        }
+        return false;
+      };
+
+      // Escape clears solo ONLY when focus is inside Overview or Breakdown controls (never while a
+      // Select popup / menu / confirmation dialog is open, and never when focus has left the panel).
+      React.useEffect(() => {
+        if (!soloKey || typeof document === "undefined") return undefined;
+        const onKeyDown = (e) => {
+          if (e.key !== "Escape") return;
+          const target = e.target;
+          if (!target) return;
+          const inOverview = Boolean(overviewCardRef.current && overviewCardRef.current.contains(target));
+          const inBreakdown = Boolean(
+            breakdownSectionRef.current && breakdownSectionRef.current.contains(target),
+          );
+          if (!inOverview && !inBreakdown) return;
+          if (shouldYieldEscape(target)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (typeof e.stopImmediatePropagation === "function") {
+            e.stopImmediatePropagation();
+          }
+          setSoloKey(null);
+          setHoveredSeriesKey(null);
+        };
+        document.addEventListener("keydown", onKeyDown, true);
+        return () => document.removeEventListener("keydown", onKeyDown, true);
+      }, [soloKey]);
       // Derived on every render (re-rendered via storeVersion / localRev); never cached per mount.
       const clearRetryNeeded = Storage.hasPendingClearRetry(host.storage);
 
@@ -627,16 +758,37 @@ const ScreenTimeUI = ((Logic, Storage) => {
         void localRev;
         const prefs = Storage.getPrefs(host.storage);
         const allData = Storage.loadAllData(host.storage);
-        const todayKey = Logic.localDayKey(Date.now());
+        const colorRanks = Logic.rankProjectColors(
+          allData.buckets,
+          allData.meta,
+          liveThreads,
+          liveProjects,
+        );
+        const chart = Logic.buildChartModel(
+          allData.buckets,
+          allData.meta,
+          liveThreads,
+          liveProjects,
+          {
+            granularity,
+            anchorDay: anchorDay || todayKey,
+            todayKey,
+            currentHour,
+            soloKey,
+            colorRanks,
+            lang,
+          },
+        );
         const agg = Logic.aggregateBuckets(
           allData.buckets,
           allData.meta,
           liveThreads,
           liveProjects,
           {
-            range,
+            dayKeys: chart.periodDays,
             todayKey,
             indexedDays: allData.index.days,
+            projectKey: soloKey,
           },
         );
 
@@ -650,27 +802,32 @@ const ScreenTimeUI = ((Logic, Storage) => {
         return {
           prefs,
           allData,
-          todayKey,
+          colorRanks,
+          chart,
           agg,
           trackedDaysCount: allData.index.days.length,
           allTimeCommits,
         };
-      }, [storeVersion, localRev, range, liveThreads, liveProjects]);
+      }, [
+        storeVersion,
+        localRev,
+        todayKey,
+        currentHour,
+        granularity,
+        anchorDay,
+        soloKey,
+        lang,
+        liveThreads,
+        liveProjects,
+      ]);
 
-      const { prefs, allData, todayKey, agg, trackedDaysCount, allTimeCommits } = snapshot;
+      const { prefs, allData, colorRanks, chart, agg, trackedDaysCount, allTimeCommits } =
+        snapshot;
 
-      const Section = ui?.Section || (({ title, children }) =>
-        h("section", { className: "t3x-st-fallback-section" }, h("h3", null, title), children));
-      const Row = ui?.Row || (({ title, description, control }) =>
-        h(
-          "div",
-          { className: "t3x-st-fallback-row" },
-          h("div", null, h("div", null, title), description ? h("small", null, description) : null),
-          control,
-        ));
-      const Badge = ui?.Badge || (({ children }) => h("span", { className: "t3x-st-badge" }, children));
-      const Button = ui?.Button || (({ onClick, disabled, children }) =>
-        h("button", { type: "button", onClick, disabled }, children));
+      const Section = ui?.Section || FallbackSection;
+      const Row = ui?.Row || FallbackRow;
+      const Badge = ui?.Badge || FallbackBadge;
+      const Button = ui?.Button || FallbackButton;
 
       function notifyToast(type, title) {
         try {
@@ -713,6 +870,7 @@ const ScreenTimeUI = ((Logic, Storage) => {
                 ? Storage.beginRetentionConfirm(host.storage, nextRetention)
                 : () => {};
             let confirmed = false;
+            confirmOpenCountRef.current += 1;
             try {
               confirmed = await host.confirm(
                 t(
@@ -722,6 +880,7 @@ const ScreenTimeUI = ((Logic, Storage) => {
                 { variant: "destructive" },
               );
             } finally {
+              confirmOpenCountRef.current = Math.max(0, confirmOpenCountRef.current - 1);
               endConfirm();
             }
             if (!confirmed || reqSeq !== retentionReqSeq) return;
@@ -873,13 +1032,19 @@ const ScreenTimeUI = ((Logic, Storage) => {
 
       async function handleClearHistory() {
         if (typeof host.confirm === "function") {
-          const ok = await host.confirm(
-            t(
-              "确认清空全部屏幕时间记录？\n所有按天统计数据与会话元数据将被永久删除，当前偏好设置会保留。",
-              "Clear all screen time history?\nAll daily statistics and thread metadata will be permanently deleted. Your preferences will be preserved.",
-            ),
-            { variant: "destructive" },
-          );
+          let ok = false;
+          confirmOpenCountRef.current += 1;
+          try {
+            ok = await host.confirm(
+              t(
+                "确认清空全部屏幕时间记录？\n所有按天统计数据与会话元数据将被永久删除，当前偏好设置会保留。",
+                "Clear all screen time history?\nAll daily statistics and thread metadata will be permanently deleted. Your preferences will be preserved.",
+              ),
+              { variant: "destructive" },
+            );
+          } finally {
+            confirmOpenCountRef.current = Math.max(0, confirmOpenCountRef.current - 1);
+          }
           if (!ok) return;
         }
         const result = await Storage.clearAllData(host.storage);
@@ -968,98 +1133,765 @@ const ScreenTimeUI = ((Logic, Storage) => {
         });
       }
 
-      function renderChart() {
-        if (range === "today") {
-          const maxMs = Math.max(1, ...agg.hourlySeries);
-          return h(
-            "div",
-            { className: "t3x-st-chart-wrap" },
-            h(
-              "div",
-              {
-                className: "t3x-st-bars",
-                role: "img",
-                "aria-label": t("今日 24 小时前台时长分布", "Today 24-hour distribution"),
-              },
-              agg.hourlySeries.map((ms, hour) => {
-                const pct = ms > 0 ? Math.max(6, Math.round((ms / maxMs) * 100)) : 0;
-                const hrLabel = `${String(hour).padStart(2, "0")}:00`;
-                const showTick = hour === 0 || hour === 6 || hour === 12 || hour === 18 || hour === 23;
-                return h(
-                  "div",
-                  {
-                    key: `h-${hour}`,
-                    className: "t3x-st-bar-col",
-                    title: `${hrLabel} — ${Logic.formatDuration(ms, lang)}`,
-                  },
-                  h(
-                    "div",
-                    { className: "t3x-st-bar-track" },
-                    h("div", {
-                      className: `t3x-st-bar-fill${ms > 0 ? " has-value" : ""}`,
-                      style: { height: `${pct}%` },
-                    }),
-                  ),
-                  h("span", { className: "t3x-st-bar-tick" }, showTick ? String(hour).padStart(2, "0") : ""),
-                );
+      function slotColorVar(slot) {
+        if (slot === "other") return "var(--t3x-st-c-other)";
+        if (slot === "unassigned") return "var(--t3x-st-c-unassigned)";
+        if (Number.isInteger(slot) && slot >= 1 && slot <= Logic.PROJECT_COLOR_COUNT) {
+          return `var(--t3x-st-c${slot})`;
+        }
+        return "var(--t3x-st-c-other)";
+      }
+
+      function resolveProjectColor(projKey) {
+        if (projKey === Logic.UNASSIGNED_PROJECT_KEY) return "var(--t3x-st-c-unassigned)";
+        if (projKey === Logic.OTHER_PROJECT_KEY) return "var(--t3x-st-c-other)";
+        const periodSlot = Logic.safeGetOwn(chart.colorSlots, projKey);
+        if (periodSlot) return slotColorVar(periodSlot);
+        const rankSlot = Logic.safeGetOwn(colorRanks, projKey);
+        if (rankSlot) return slotColorVar(rankSlot);
+        return "var(--t3x-st-c-other)";
+      }
+
+      function handleGranularityChange(nextGran) {
+        if (nextGran === granularity) return;
+        setGranularity(nextGran);
+        setHoveredColIdx(null);
+        setHoveredSeriesKey(null);
+        setFocusedColIdx(-1);
+      }
+
+      function handleStepPeriod(delta) {
+        const liveToday = Logic.localDayKey(Date.now());
+        setAnchorDay((prev) => {
+          const nextAnchor = Logic.shiftPeriod(granularity, prev || liveToday, delta, liveToday);
+          return nextAnchor === liveToday ? null : nextAnchor;
+        });
+        if (liveToday !== clockRef.current.todayKey) {
+          setLocalRev((r) => r + 1);
+        }
+        setHoveredColIdx(null);
+        setFocusedColIdx(-1);
+      }
+
+      function handleBackToCurrent() {
+        setAnchorDay(null);
+        setHoveredColIdx(null);
+        setFocusedColIdx(-1);
+      }
+
+      function handleToggleSolo(projectKey) {
+        if (!projectKey || projectKey === Logic.OTHER_PROJECT_KEY) return;
+        setSoloKey((prev) => (prev === projectKey ? null : projectKey));
+        setHoveredSeriesKey(null);
+      }
+
+      function buildColumnAriaLabel(col) {
+        const totalTxt = Logic.formatDuration(col.totalMs, lang);
+        if (col.isFuture) {
+          return t(`${col.longLabel}，尚未到达`, `${col.longLabel}, upcoming`);
+        }
+        if (col.totalMs <= 0) {
+          return t(`${col.longLabel}，无记录`, `${col.longLabel}, no activity`);
+        }
+        const parts = [`${col.longLabel}`, totalTxt];
+        if (!soloKey && !(granularity === "day" && chart.dayLegacyMode === "full")) {
+          for (const s of chart.series) {
+            const v = Logic.safeGetOwn(col.seriesValues, s.key) || 0;
+            if (v > 0) {
+              parts.push(`${s.title} ${Logic.formatCompactDuration(v, lang)}`);
+            }
+          }
+          if (col.legacyMs > 0) {
+            parts.push(
+              `${t("未细分", "Not itemized")} ${Logic.formatCompactDuration(col.legacyMs, lang)}`,
+            );
+          }
+        }
+        return parts.join(lang === "zh" ? "，" : ", ");
+      }
+
+      function renderOverviewCard() {
+        const granularityTabs = [
+          { id: "day", label: t("日", "Day") },
+          { id: "week", label: t("周", "Week") },
+          { id: "month", label: t("月", "Month") },
+          { id: "all", label: t("全部", "All") },
+        ];
+        const colCount = chart.columns.length;
+        colBtnRefs.current.length = colCount;
+        const activeCol =
+          hoveredColIdx !== null && hoveredColIdx >= 0 && hoveredColIdx < colCount
+            ? chart.columns[hoveredColIdx]
+            : null;
+        const currentIdx = chart.columns.findIndex((c) => c.isCurrent);
+        const safeFocusIdx =
+          focusedColIdx >= 0 && focusedColIdx < colCount
+            ? focusedColIdx
+            : currentIdx >= 0
+              ? currentIdx
+              : Math.max(0, colCount - 1);
+
+        const handleColKeyDown = (e, idx) => {
+          if (colCount <= 0) return;
+          let nextIdx = null;
+          if (e.key === "ArrowLeft") nextIdx = Math.max(0, idx - 1);
+          else if (e.key === "ArrowRight") nextIdx = Math.min(colCount - 1, idx + 1);
+          else if (e.key === "Home") nextIdx = 0;
+          else if (e.key === "End") nextIdx = colCount - 1;
+          else return;
+          e.preventDefault();
+          setFocusedColIdx(nextIdx);
+          setHoveredColIdx(nextIdx);
+          const btn = colBtnRefs.current[nextIdx];
+          if (btn && typeof btn.focus === "function") btn.focus();
+        };
+
+        const handleCardKeyDown = (e) => {
+          if (e.key === "Escape" && soloKey) {
+            if (shouldYieldEscape(e.target)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setSoloKey(null);
+            setHoveredSeriesKey(null);
+          }
+        };
+
+        const handleGranKeyDown = (e, idx) => {
+          const len = granularityTabs.length;
+          let nextIdx = null;
+          if (e.key === "ArrowLeft") nextIdx = (idx - 1 + len) % len;
+          else if (e.key === "ArrowRight") nextIdx = (idx + 1) % len;
+          else if (e.key === "Home") nextIdx = 0;
+          else if (e.key === "End") nextIdx = len - 1;
+          else return;
+          e.preventDefault();
+          handleGranularityChange(granularityTabs[nextIdx].id);
+          const btn = granBtnRefs.current[nextIdx];
+          if (btn && typeof btn.focus === "function") btn.focus();
+        };
+
+        const readoutDotSolo = chart.soloSeries
+          ? h(
+              "span",
+              { className: "t3x-st-readout-solo-wrap" },
+              h("span", {
+                className: "t3x-st-dot t3x-st-dot-lg",
+                style: { background: slotColorVar(chart.soloSeries.slot) },
+                "aria-hidden": "true",
               }),
+              h("span", { className: "t3x-st-readout-solo" }, chart.soloSeries.title),
+            )
+          : null;
+
+        // Row B: Readout (period summary OR hovered/focused bar)
+        let readoutLeft;
+        let readoutRight;
+        if (activeCol) {
+          let deltaNode = null;
+          if (
+            granularity !== "day" &&
+            !activeCol.isFuture &&
+            chart.avgMs > 0 &&
+            activeCol.totalMs > 0
+          ) {
+            const expectedAvg =
+              granularity === "month" && activeCol.dayCount > 0 && activeCol.dayCount < 7
+                ? chart.avgMs * (activeCol.dayCount / 7)
+                : chart.avgMs;
+            if (expectedAvg > 0) {
+              const pctDelta = Math.round(((activeCol.totalMs - expectedAvg) / expectedAvg) * 100);
+              const deltaText =
+                pctDelta >= 0 ? `+${pctDelta}%` : `\u2212${Math.abs(pctDelta)}%`;
+              deltaNode = h(
+                "span",
+                { className: `t3x-st-readout-delta${pctDelta >= 0 ? " is-up" : " is-down"}` },
+                deltaText,
+              );
+            }
+          }
+          const isDashTotal =
+            activeCol.isFuture ||
+            (chart.soloHasGhostBars && activeCol.totalMs === 0 && activeCol.legacyMs > 0);
+          const colTotalText = isDashTotal
+            ? "\u2014"
+            : activeCol.totalMs === 0
+              ? t("0分", "0m")
+              : Logic.formatDuration(activeCol.totalMs, lang);
+          readoutLeft = h(
+            "div",
+            { className: "t3x-st-readout-left" },
+            h("span", { className: "t3x-st-readout-bucket" }, activeCol.longLabel),
+            readoutDotSolo,
+            h(
+              "span",
+              { className: `t3x-st-readout-total${isDashTotal || activeCol.totalMs === 0 ? " is-muted" : ""}` },
+              colTotalText,
             ),
+            deltaNode,
+          );
+          const rightText = activeCol.isFuture
+            ? t("尚未到达", "Upcoming")
+            : activeCol.threadCount > 0
+              ? t(
+                  `${activeCol.threadCount} 个对话`,
+                  `${activeCol.threadCount} thread${activeCol.threadCount === 1 ? "" : "s"}`,
+                )
+              : activeCol.legacyMs > 0 && granularity === "day"
+                ? chart.soloHasGhostBars
+                  ? t(
+                      `升级前未细分 · 该时段共 ${Logic.formatCompactDuration(activeCol.legacyMs, lang)}`,
+                      `Pre-upgrade · ${Logic.formatCompactDuration(activeCol.legacyMs, lang)} total`,
+                    )
+                  : t("升级前记录", "Pre-upgrade")
+                : t("无记录", "No activity");
+          readoutRight = h("span", { className: "t3x-st-readout-meta" }, rightText);
+        } else {
+          readoutLeft = h(
+            "div",
+            { className: "t3x-st-readout-left" },
+            readoutDotSolo,
+            h(
+              "span",
+              { className: `t3x-st-readout-total${chart.totalMs === 0 ? " is-muted" : ""}` },
+              chart.totalMs === 0 ? "\u2014" : Logic.formatDuration(chart.totalMs, lang),
+            ),
+          );
+          const threadPart = t(
+            `${agg.threadCount} 个对话`,
+            `${agg.threadCount} thread${agg.threadCount === 1 ? "" : "s"}`,
+          );
+          let secondaryPart = "";
+          if (granularity === "day") {
+            if (chart.peakHour !== null) {
+              const hr = `${String(chart.peakHour).padStart(2, "0")}:00`;
+              secondaryPart = t(`峰值 ${hr}`, `Peak ${hr}`);
+            }
+          } else if (chart.avgMs > 0) {
+            const avgTxt = Logic.formatCompactDuration(chart.avgMs, lang);
+            if (chart.avgUnit === "week") {
+              secondaryPart = t(`周均 ${avgTxt}`, `${avgTxt}/wk avg`);
+            } else if (chart.avgUnit === "month") {
+              secondaryPart = t(`月均 ${avgTxt}`, `${avgTxt}/mo avg`);
+            } else if (chart.avgUnit === "year") {
+              secondaryPart = t(`年均 ${avgTxt}`, `${avgTxt}/yr avg`);
+            } else {
+              secondaryPart = t(`日均 ${avgTxt}`, `${avgTxt}/day avg`);
+            }
+          } else if (chart.dailyAvgMs > 0) {
+            const dAvgTxt = Logic.formatCompactDuration(chart.dailyAvgMs, lang);
+            secondaryPart = t(`日均 ${dAvgTxt}`, `${dAvgTxt}/day avg`);
+          }
+          readoutRight = h(
+            "span",
+            { className: "t3x-st-readout-meta" },
+            secondaryPart ? `${threadPart} · ${secondaryPart}` : threadPart,
           );
         }
 
-        const fullSeries = agg.dailySeries;
-        const visibleSeries = fullSeries.length > 60 ? fullSeries.slice(-60) : fullSeries;
-        const maxMs = Math.max(1, ...visibleSeries.map((d) => d.ms));
-        const tickStep = Math.max(1, Math.ceil(visibleSeries.length / 6));
+        // Y-axis ticks & dashed average line positioning
+        const hasAvgLine = chart.avgMs > 0 && chart.yMax > 0 && chart.avgMs <= chart.yMax;
+        const avgPct = hasAvgLine ? (chart.avgMs / chart.yMax) * 100 : -100;
+        const isEmptyPeriod =
+          chart.totalMs <= 0 &&
+          !(granularity === "day" && chart.dayLegacyMode === "full" && !soloKey);
+        const emptyMsg = soloKey
+          ? t("此项目在本期无记录", "No activity for this project in this period")
+          : granularity === "day"
+            ? t("这一天还没有记录", "No screen time this day")
+            : granularity === "week"
+              ? t("这一周还没有记录", "No screen time this week")
+              : granularity === "month"
+                ? t("这个月还没有记录", "No screen time this month")
+                : t("暂无前台停留记录", "No screen time recorded yet");
+
+        // Legend visibility & interaction mode (stable chip count on hover -> zero layout jump)
+        const showLegend = chart.series.length > 0 || Boolean(soloKey);
+        const isSingleNonFilterable = !soloKey && chart.series.length === 1;
+        const isFullLegacyDay = granularity === "day" && chart.dayLegacyMode === "full";
+        const periodLegacyTotal = chart.columns.reduce((acc, c) => acc + (c.legacyMs || 0), 0);
+        const showLegacyLegendChip =
+          periodLegacyTotal > 0 &&
+          ((granularity === "day" &&
+            ((!soloKey && chart.dayLegacyMode === "partial") ||
+              Boolean(chart.soloHasGhostBars))) ||
+            (granularity !== "day" && !soloKey));
+        const legendUseBucket = Boolean(activeCol) && !isFullLegacyDay;
+        const legacyChipMs = legendUseBucket ? activeCol.legacyMs : periodLegacyTotal;
+        const activeGranTabId = `t3x-st-gran-tab-${granularity}`;
+        const chartPanelId = "t3x-st-chart-tabpanel";
 
         return h(
           "div",
-          { className: "t3x-st-chart-wrap" },
+          {
+            ref: overviewCardRef,
+            className: `t3x-st-chart-card is-gran-${granularity}${soloKey ? " is-solo" : ""}`,
+            onKeyDown: handleCardKeyDown,
+          },
+          // Row A: Period stepper + Granularity tabs
+          h(
+            "div",
+            { className: "t3x-st-chart-head" },
+            h(
+              "div",
+              { className: "t3x-st-period-nav" },
+              granularity !== "all"
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "t3x-st-step-btn",
+                      disabled: !chart.canPrev,
+                      "aria-label": chart.prevLabel,
+                      onClick: () => handleStepPeriod(-1),
+                    },
+                    "\u2039",
+                  )
+                : null,
+              h("span", { className: "t3x-st-period-label" }, chart.periodLabel),
+              granularity !== "all"
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "t3x-st-step-btn",
+                      disabled: !chart.canNext,
+                      "aria-label": chart.nextLabel,
+                      onClick: () => handleStepPeriod(1),
+                    },
+                    "\u203A",
+                  )
+                : null,
+              granularity !== "all" && !chart.isCurrentPeriod
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "t3x-st-back-btn",
+                      onClick: handleBackToCurrent,
+                    },
+                    chart.backLabel,
+                  )
+                : null,
+            ),
+            h(
+              "div",
+              { className: "t3x-st-chart-head-right" },
+              !prefs.trackingEnabled
+                ? h(Badge, { variant: "outline" }, t("统计已暂停", "Tracking paused"))
+                : null,
+              h(
+                "div",
+                {
+                  className: "t3x-st-segmented",
+                  role: "tablist",
+                  "aria-label": t("时间粒度", "Time granularity"),
+                },
+                granularityTabs.map((tab, idx) =>
+                  h(
+                    "button",
+                    {
+                      key: tab.id,
+                      id: `t3x-st-gran-tab-${tab.id}`,
+                      ref: (el) => {
+                        granBtnRefs.current[idx] = el;
+                      },
+                      type: "button",
+                      role: "tab",
+                      tabIndex: granularity === tab.id ? 0 : -1,
+                      "aria-selected": granularity === tab.id,
+                      "aria-controls": chartPanelId,
+                      className: `t3x-st-seg-btn${granularity === tab.id ? " is-active" : ""}`,
+                      onClick: () => handleGranularityChange(tab.id),
+                      onKeyDown: (e) => handleGranKeyDown(e, idx),
+                    },
+                    tab.label,
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          // Tabpanel body (Row B readout + Plot + Legend)
           h(
             "div",
             {
-              className: "t3x-st-bars",
-              role: "img",
-              "aria-label": t("按天前台时长分布", "Daily screen time distribution"),
+              id: chartPanelId,
+              role: "tabpanel",
+              "aria-labelledby": activeGranTabId,
+              className: "t3x-st-chart-body",
             },
-            visibleSeries.map((item, idx) => {
-              const pct = item.ms > 0 ? Math.max(6, Math.round((item.ms / maxMs) * 100)) : 0;
-              const showTick = idx === 0 || idx === visibleSeries.length - 1 || idx % tickStep === 0;
-              return h(
+            // Row B: Dynamic inline readout
+            h("div", { className: "t3x-st-chart-readout" }, readoutLeft, readoutRight),
+
+            // Plot + right Y-axis gutter + bottom X-axis labels
+            h(
+            "div",
+            {
+              className: "t3x-st-plot-grid",
+              onMouseLeave: () => setHoveredColIdx(null),
+            },
+            h(
+              "div",
+              { className: "t3x-st-plot" },
+              // Horizontal gridlines (0 / step / 2*step)
+              h(
+                "div",
+                { className: "t3x-st-grid", "aria-hidden": "true" },
+                chart.ticks.map((tickMs, idx) => {
+                  const pct = chart.yMax > 0 ? (tickMs / chart.yMax) * 100 : idx * 50;
+                  return h("div", {
+                    key: `g-${idx}`,
+                    className: `t3x-st-grid-line${idx === 0 ? " is-baseline" : ""}`,
+                    style: { bottom: `${pct}%` },
+                  });
+                }),
+              ),
+              // Subtle dashed average reference line
+              hasAvgLine
+                ? h("div", {
+                    className: "t3x-st-avg-line",
+                    style: { bottom: `${avgPct}%` },
+                    "aria-hidden": "true",
+                  })
+                : null,
+              // Interactive bar columns
+              h(
                 "div",
                 {
-                  key: item.day,
-                  className: "t3x-st-bar-col",
-                  title: `${item.day} — ${Logic.formatDuration(item.ms, lang)}`,
+                  className: "t3x-st-cols",
+                  role: "group",
+                  "aria-label": chart.periodLabel,
                 },
-                h(
-                  "div",
-                  { className: "t3x-st-bar-track" },
-                  h("div", {
-                    className: `t3x-st-bar-fill${item.ms > 0 ? " has-value" : ""}`,
-                    style: { height: `${pct}%` },
-                  }),
-                ),
+                chart.columns.map((col, idx) => {
+                  const isHovered = hoveredColIdx === idx;
+                  const isFullLegacyBar =
+                    granularity === "day" && chart.dayLegacyMode === "full" && !soloKey;
+                  const showSoloGhost = Boolean(chart.soloHasGhostBars) && col.legacyMs > 0;
+                  const visualTotalMs = showSoloGhost ? col.totalMs + col.legacyMs : col.totalMs;
+                  const heightPct =
+                    chart.yMax > 0 && visualTotalMs > 0
+                      ? Math.min(100, (visualTotalMs / chart.yMax) * 100)
+                      : 0;
+
+                  let barNode = null;
+                  if (col.isFuture) {
+                    barNode = null;
+                  } else if (visualTotalMs <= 0) {
+                    barNode = h("span", { className: "t3x-st-empty-cap", "aria-hidden": "true" });
+                  } else if (isFullLegacyBar) {
+                    barNode = h("span", {
+                      className: "t3x-st-stack is-legacy-full",
+                      style: { height: `${heightPct}%` },
+                      "aria-hidden": "true",
+                    });
+                  } else {
+                    barNode = h(
+                      "span",
+                      {
+                        className: "t3x-st-stack",
+                        style: { height: `${heightPct}%` },
+                        "aria-hidden": "true",
+                      },
+                      col.segments.map((seg) => {
+                        const dimmed =
+                          !soloKey &&
+                          hoveredSeriesKey !== null &&
+                          hoveredSeriesKey !== seg.key;
+                        return h("span", {
+                          key: seg.key,
+                          className: `t3x-st-seg${dimmed ? " is-dimmed" : ""}`,
+                          style: {
+                            flexGrow: seg.ms,
+                            background: slotColorVar(seg.slot),
+                          },
+                        });
+                      }),
+                      col.legacyMs > 0 && (!soloKey || showSoloGhost)
+                        ? h("span", {
+                            key: Logic.LEGACY_SERIES_KEY,
+                            className: `t3x-st-seg t3x-st-hatch${showSoloGhost ? " is-solo-ghost" : ""}${
+                              !soloKey && hoveredSeriesKey !== null ? " is-dimmed" : ""
+                            }`,
+                            style: { flexGrow: col.legacyMs },
+                          })
+                        : null,
+                    );
+                  }
+
+                  return h(
+                    "button",
+                    {
+                      key: col.key,
+                      ref: (el) => {
+                        colBtnRefs.current[idx] = el;
+                      },
+                      type: "button",
+                      tabIndex: idx === safeFocusIdx ? 0 : -1,
+                      className: `t3x-st-col${isHovered ? " is-hovered" : ""}${col.isFuture ? " is-future" : ""}${col.isCurrent ? " is-current" : ""}`,
+                      "aria-label": buildColumnAriaLabel(col),
+                      onMouseEnter: () => setHoveredColIdx(idx),
+                      onFocus: () => {
+                        setFocusedColIdx(idx);
+                        setHoveredColIdx(idx);
+                      },
+                      onBlur: () => {
+                        setHoveredColIdx((cur) => (cur === idx ? null : cur));
+                      },
+                      onKeyDown: (e) => handleColKeyDown(e, idx),
+                    },
+                    barNode,
+                  );
+                }),
+              ),
+              isEmptyPeriod
+                ? h(
+                    "div",
+                    { className: "t3x-st-plot-empty" },
+                    h("span", { className: "t3x-st-plot-empty-pill" }, emptyMsg),
+                  )
+                : null,
+            ),
+            // Right Y-axis gutter
+            h(
+              "div",
+              { className: "t3x-st-yaxis", "aria-hidden": "true" },
+              chart.ticks.map((tickMs, idx) => {
+                const pct = chart.yMax > 0 ? (tickMs / chart.yMax) * 100 : idx * 50;
+                const collidesWithAvg = hasAvgLine && Math.abs(pct - avgPct) < 7;
+                if (collidesWithAvg) return null;
+                const label =
+                  tickMs === 0 ? "0" : Logic.formatCompactDuration(tickMs, lang);
+                return h(
+                  "span",
+                  {
+                    key: `y-${idx}`,
+                    className: `t3x-st-ytick${idx === 0 ? " is-zero" : idx === 2 ? " is-top" : ""}`,
+                    style: { bottom: `${pct}%` },
+                  },
+                  label,
+                );
+              }),
+              hasAvgLine
+                ? h(
+                    "span",
+                    {
+                      className: "t3x-st-avg-label",
+                      style: { bottom: `${avgPct}%` },
+                    },
+                    t("均", "avg"),
+                  )
+                : null,
+            ),
+            // Bottom X-axis labels aligned 1:1 with columns
+            h(
+              "div",
+              { className: "t3x-st-xlabels", "aria-hidden": "true" },
+              chart.columns.map((col) =>
                 h(
                   "span",
-                  { className: "t3x-st-bar-tick" },
-                  showTick ? shortDayLabel(item.day) : "",
+                  {
+                    key: `x-${col.key}`,
+                    className: `t3x-st-xlabel${col.isCurrent ? " is-current" : ""}${col.isFuture ? " is-future" : ""}`,
+                  },
+                  col.label ? h("span", { className: "t3x-st-xlabel-text" }, col.label) : null,
+                  col.isCurrent
+                    ? h("span", {
+                        className: `t3x-st-now-dot${col.label ? "" : " is-solo-dot"}`,
+                      })
+                    : null,
                 ),
-              );
-            }),
+              ),
+            ),
+          ),
+
+          // Interactive Project Legend
+          showLegend
+            ? h(
+                "div",
+                { className: "t3x-st-legend" },
+                !isSingleNonFilterable
+                  ? h(
+                      "button",
+                      {
+                        type: "button",
+                        className: `t3x-st-chip t3x-st-chip-all${!soloKey ? " is-pressed" : ""}`,
+                        "aria-pressed": !soloKey,
+                        onClick: () => {
+                          setSoloKey(null);
+                          setHoveredSeriesKey(null);
+                        },
+                      },
+                      t("全部项目", "All projects"),
+                    )
+                  : null,
+                chart.series.map((s) => {
+                  const valMs = legendUseBucket
+                    ? Logic.safeGetOwn(activeCol.seriesValues, s.key) || 0
+                    : s.ms;
+                  const valText =
+                    legendUseBucket && valMs === 0
+                      ? "0"
+                      : Logic.formatCompactDuration(valMs, lang);
+                  // Let CSS Grid size intrinsically across ALL unique candidate labels in the real rendered font
+                  // so chip width NEVER changes on hover regardless of font metrics (e.g. "12h" vs "59m").
+                  const candidateSet = new Set([Logic.formatCompactDuration(s.ms, lang)]);
+                  if (!isFullLegacyDay) {
+                    for (const col of chart.columns) {
+                      const cv = Logic.safeGetOwn(col.seriesValues, s.key) || 0;
+                      candidateSet.add(cv === 0 ? "0" : Logic.formatCompactDuration(cv, lang));
+                    }
+                  }
+                  const candidateLabels = Array.from(candidateSet);
+                  const isZero = Boolean(legendUseBucket && valMs === 0);
+                  const isPressed = soloKey === s.key;
+                  const isDimmed = Boolean(soloKey && soloKey !== s.key);
+                  const isInteractive = !isSingleNonFilterable && !s.isOther;
+
+                  const content = [
+                    h("span", {
+                      key: "dot",
+                      className: "t3x-st-dot",
+                      style: { background: slotColorVar(s.slot) },
+                      "aria-hidden": "true",
+                    }),
+                    h("span", { key: "name", className: "t3x-st-chip-name" }, s.title),
+                    h(
+                      "span",
+                      { key: "val", className: "t3x-st-chip-val" },
+                      candidateLabels.map((lbl, cIdx) =>
+                        h(
+                          "span",
+                          {
+                            key: `sz-${cIdx}`,
+                            className: "t3x-st-chip-val-sizer",
+                            "aria-hidden": "true",
+                          },
+                          lbl,
+                        ),
+                      ),
+                      h("span", { className: "t3x-st-chip-val-live" }, valText),
+                    ),
+                  ];
+
+                  if (!isInteractive) {
+                    return h(
+                      "span",
+                      {
+                        key: s.key,
+                        className: `t3x-st-chip is-static${isZero ? " is-zero" : ""}${isDimmed ? " is-dimmed" : ""}`,
+                        onMouseEnter:
+                          !soloKey && s.isOther
+                            ? () => setHoveredSeriesKey(s.key)
+                            : undefined,
+                        onMouseLeave:
+                          !soloKey && s.isOther
+                            ? () => setHoveredSeriesKey(null)
+                            : undefined,
+                      },
+                      content,
+                    );
+                  }
+
+                  return h(
+                    "button",
+                    {
+                      key: s.key,
+                      type: "button",
+                      className: `t3x-st-chip${isPressed ? " is-pressed" : ""}${isZero ? " is-zero" : ""}${isDimmed ? " is-dimmed" : ""}`,
+                      "aria-pressed": isPressed,
+                      onClick: () => handleToggleSolo(s.key),
+                      onMouseEnter: !soloKey ? () => setHoveredSeriesKey(s.key) : undefined,
+                      onMouseLeave: !soloKey ? () => setHoveredSeriesKey(null) : undefined,
+                    },
+                    content,
+                  );
+                }),
+                showLegacyLegendChip
+                  ? (() => {
+                      const legSet = new Set([Logic.formatCompactDuration(periodLegacyTotal, lang)]);
+                      for (const col of chart.columns) {
+                        legSet.add(
+                          col.legacyMs === 0 ? "0" : Logic.formatCompactDuration(col.legacyMs, lang),
+                        );
+                      }
+                      const legCandidates = Array.from(legSet);
+                      const legLive =
+                        legendUseBucket && legacyChipMs === 0
+                          ? "0"
+                          : Logic.formatCompactDuration(legacyChipMs, lang);
+                      return h(
+                        "span",
+                        {
+                          key: Logic.LEGACY_SERIES_KEY,
+                          className: `t3x-st-chip is-static${legendUseBucket && legacyChipMs === 0 ? " is-zero" : ""}`,
+                        },
+                        h("span", {
+                          className: "t3x-st-dot t3x-st-hatch",
+                          "aria-hidden": "true",
+                        }),
+                        h("span", { className: "t3x-st-chip-name" }, t("未细分", "Not itemized")),
+                        h(
+                          "span",
+                          { className: "t3x-st-chip-val" },
+                          legCandidates.map((lbl, cIdx) =>
+                            h(
+                              "span",
+                              {
+                                key: `lsz-${cIdx}`,
+                                className: "t3x-st-chip-val-sizer",
+                                "aria-hidden": "true",
+                              },
+                              lbl,
+                            ),
+                          ),
+                          h("span", { className: "t3x-st-chip-val-live" }, legLive),
+                        ),
+                      );
+                    })()
+                  : null,
+              )
+            : null,
+
+          granularity === "day" && chart.dayLegacyMode === "full" && periodLegacyTotal > 0
+            ? h(
+                "p",
+                { className: "t3x-st-legacy-note" },
+                t(
+                  "此日为升级前数据，小时分布未按项目细分",
+                  "Hourly split by project isn't available for days before this update.",
+                ),
+              )
+            : null,
+          granularity === "day" && chart.dayMissingHourlyMs > 0
+            ? h(
+                "p",
+                { className: "t3x-st-legacy-note" },
+                t(
+                  `有 ${Logic.formatCompactDuration(chart.dayMissingHourlyMs, lang)} 缺少小时分布记录，未在小时图中展示`,
+                  `${Logic.formatCompactDuration(chart.dayMissingHourlyMs, lang)} has no stored hour breakdown and isn't plotted above.`,
+                ),
+              )
+            : null,
           ),
         );
       }
 
       function renderBreakdownList() {
-        if (agg.totalMs <= 0) {
+        const isProjectsTab = groupBy === "projects";
+        const hasContent = isProjectsTab ? agg.byProject.length > 0 : agg.totalMs > 0;
+        if (!hasContent) {
           return h(
             "div",
             { className: "t3x-st-empty" },
-            t(
-              "所选时间范围内暂无前台停留记录。",
-              "No foreground screen time recorded in this time range.",
-            ),
+            soloKey
+              ? t(
+                  "所选项目在当前时间范围内暂无记录。",
+                  "No screen time recorded for this project in this period.",
+                )
+              : t(
+                  "所选时间范围内暂无前台停留记录。",
+                  "No foreground screen time recorded in this time range.",
+                ),
           );
         }
 
@@ -1160,12 +1992,20 @@ const ScreenTimeUI = ((Logic, Storage) => {
 
         if (groupBy === "projects") {
           const maxProjMs = Math.max(1, agg.byProject[0]?.ms || 1);
+          const distinctEnvs = new Set(
+            agg.byProject.map((p) => p.environmentId).filter(Boolean),
+          );
+          const showEnvBadge = distinctEnvs.size >= 2;
+          const canToggleSolo = agg.byProject.length > 1 || Boolean(soloKey);
+
           return h(
             "div",
             { className: "t3x-st-list" },
             agg.byProject.map((item) => {
               const barPct = Math.max(3, Math.round((item.ms / maxProjMs) * 100));
-              const projName = item.title || t("未归属项目", "Unassigned project");
+              const projName = item.title || t("未归属项目", "No project");
+              const projColor = resolveProjectColor(item.key);
+              const isSelected = soloKey === item.key;
               const subMeta = t(
                 `${item.threadCount} 个对话 · ${item.visits} 次访问`,
                 `${item.threadCount} thread${item.threadCount === 1 ? "" : "s"} · ${item.visits} visit${item.visits === 1 ? "" : "s"}`,
@@ -1173,19 +2013,47 @@ const ScreenTimeUI = ((Logic, Storage) => {
 
               return h(
                 "div",
-                { key: item.key, className: "t3x-st-item" },
+                {
+                  key: item.key,
+                  role: canToggleSolo ? "button" : undefined,
+                  tabIndex: canToggleSolo ? 0 : undefined,
+                  "aria-pressed": canToggleSolo ? isSelected : undefined,
+                  className: `t3x-st-item${canToggleSolo ? " is-clickable" : ""}${isSelected ? " is-selected" : ""}`,
+                  onClick: canToggleSolo ? () => handleToggleSolo(item.key) : undefined,
+                  onKeyDown: canToggleSolo
+                    ? (e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          handleToggleSolo(item.key);
+                        }
+                      }
+                    : undefined,
+                },
                 h(
                   "div",
                   { className: "t3x-st-item-head" },
                   h(
                     "div",
                     { className: "t3x-st-item-main" },
-                    h("span", { className: "t3x-st-item-title" }, projName),
+                    h(
+                      "span",
+                      { className: "t3x-st-item-title t3x-st-item-title-proj" },
+                      h("span", {
+                        className: "t3x-st-dot",
+                        style: { background: projColor },
+                        "aria-hidden": "true",
+                      }),
+                      h("span", { className: "t3x-st-item-title-text" }, projName),
+                    ),
                     h(
                       "div",
                       { className: "t3x-st-item-badges" },
-                      item.environmentId
-                        ? h(Badge, { variant: "outline" }, item.environmentId)
+                      showEnvBadge && item.environmentId
+                        ? h(
+                            "span",
+                            { title: item.environmentId, className: "t3x-st-env-wrap" },
+                            h(Badge, { variant: "outline" }, item.environmentId.slice(0, 8)),
+                          )
                         : null,
                       h("span", { className: "t3x-st-item-meta" }, subMeta),
                     ),
@@ -1205,8 +2073,8 @@ const ScreenTimeUI = ((Logic, Storage) => {
                   "div",
                   { className: "t3x-st-progress-track" },
                   h("div", {
-                    className: "t3x-st-progress-fill",
-                    style: { width: `${barPct}%` },
+                    className: "t3x-st-progress-fill is-proj",
+                    style: { width: `${barPct}%`, background: projColor },
                   }),
                 ),
               );
@@ -1500,13 +2368,6 @@ const ScreenTimeUI = ((Logic, Storage) => {
         );
       }
 
-      const rangeTabs = [
-        { id: "today", label: t("今天", "Today") },
-        { id: "7d", label: t("7天", "7d") },
-        { id: "30d", label: t("30天", "30d") },
-        { id: "all", label: t("全部", "All") },
-      ];
-
       const groupTabs = [
         { id: "threads", label: t("对话", "Threads") },
         { id: "projects", label: t("项目", "Projects") },
@@ -1529,128 +2390,50 @@ const ScreenTimeUI = ((Logic, Storage) => {
 
       return h(
         "div",
-        { className: "t3x-st-root" },
+        { ref: rootElRef, className: "t3x-st-root" },
 
-        // Section 1: Overview, Range Switcher, KPIs, Bar Chart
+        // Section 1: Unified Overview Card (period stepper, granularity, inline readout, stacked/solo chart & legend)
         h(
           Section,
           { title: t("屏幕时间概览", "Screen Time Overview") },
-          h(
-            "div",
-            { className: "t3x-st-toolbar" },
-            h(
-              "div",
-              {
-                className: "t3x-st-segmented",
-                role: "tablist",
-                "aria-label": t("时间范围", "Time range"),
-              },
-              rangeTabs.map((tab) =>
-                h(
-                  "button",
-                  {
-                    key: tab.id,
-                    type: "button",
-                    role: "tab",
-                    "aria-selected": range === tab.id,
-                    className: `t3x-st-seg-btn${range === tab.id ? " is-active" : ""}`,
-                    onClick: () => setRange(tab.id),
-                  },
-                  tab.label,
-                ),
-              ),
-            ),
-            !prefs.trackingEnabled
-              ? h(
-                  Badge,
-                  { variant: "outline" },
-                  t("统计已暂停", "Tracking paused"),
-                )
-              : null,
-          ),
-
-          h(
-            "div",
-            { className: "t3x-st-kpis" },
-            h(
-              "div",
-              { className: "t3x-st-kpi-card" },
-              h("span", { className: "t3x-st-kpi-label" }, t("前台总时长", "Total Time")),
-              h(
-                "span",
-                { className: "t3x-st-kpi-value" },
-                Logic.formatDuration(agg.totalMs, lang),
-              ),
-              h(
-                "span",
-                { className: "t3x-st-kpi-sub" },
-                t(`${agg.activeDays} 个活跃日`, `${agg.activeDays} active day${agg.activeDays === 1 ? "" : "s"}`),
-              ),
-            ),
-            h(
-              "div",
-              { className: "t3x-st-kpi-card" },
-              h("span", { className: "t3x-st-kpi-label" }, t("活跃对话", "Active Threads")),
-              h("span", { className: "t3x-st-kpi-value" }, String(agg.threadCount)),
-              h(
-                "span",
-                { className: "t3x-st-kpi-sub" },
-                t(`${agg.byProject.length} 个项目`, `${agg.byProject.length} project${agg.byProject.length === 1 ? "" : "s"}`),
-              ),
-            ),
-            h(
-              "div",
-              { className: "t3x-st-kpi-card" },
-              h("span", { className: "t3x-st-kpi-label" }, t("日均时长", "Daily Average")),
-              h(
-                "span",
-                { className: "t3x-st-kpi-value" },
-                Logic.formatDuration(agg.avgDailyMs, lang),
-              ),
-              h(
-                "span",
-                { className: "t3x-st-kpi-sub" },
-                agg.calendarDaysInRange > 0
-                  ? t(`按 ${agg.calendarDaysInRange} 天计`, `Across ${agg.calendarDaysInRange}d`)
-                  : "—",
-              ),
-            ),
-          ),
-
-          renderChart(),
+          renderOverviewCard(),
         ),
 
         // Section 2: Ranked Breakdown
         h(
-          Section,
-          { title: t("时长明细", "Usage Breakdown") },
+          "div",
+          { ref: breakdownSectionRef },
           h(
-            "div",
-            { className: "t3x-st-toolbar" },
+            Section,
+            { title: t("时长明细", "Usage Breakdown") },
             h(
               "div",
-              {
-                className: "t3x-st-segmented",
-                role: "tablist",
-                "aria-label": t("分组维度", "Group by"),
-              },
-              groupTabs.map((tab) =>
-                h(
-                  "button",
-                  {
-                    key: tab.id,
-                    type: "button",
-                    role: "tab",
-                    "aria-selected": groupBy === tab.id,
-                    className: `t3x-st-seg-btn${groupBy === tab.id ? " is-active" : ""}`,
-                    onClick: () => setGroupBy(tab.id),
-                  },
-                  tab.label,
+              { className: "t3x-st-toolbar" },
+              h(
+                "div",
+                {
+                  className: "t3x-st-segmented",
+                  role: "tablist",
+                  "aria-label": t("分组维度", "Group by"),
+                },
+                groupTabs.map((tab) =>
+                  h(
+                    "button",
+                    {
+                      key: tab.id,
+                      type: "button",
+                      role: "tab",
+                      "aria-selected": groupBy === tab.id,
+                      className: `t3x-st-seg-btn${groupBy === tab.id ? " is-active" : ""}`,
+                      onClick: () => setGroupBy(tab.id),
+                    },
+                    tab.label,
+                  ),
                 ),
               ),
             ),
+            renderBreakdownList(),
           ),
-          renderBreakdownList(),
         ),
 
         // Section 3: Preferences

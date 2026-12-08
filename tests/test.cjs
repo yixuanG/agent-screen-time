@@ -1596,11 +1596,14 @@ test("end-to-end mock host lifecycle: 0 runtime timers, 0 streaming writes, full
     assert.equal(toasts[toasts.length - 1]?.type, "error");
     shouldOpenThrow = false;
 
-    // Test Range Today (24 hourly bars) & Group tabs (Projects / Models)
+    // Test Granularity Day (24 hourly columns) & Group tabs (Projects / Models)
     const tabButtons = findNodes(settingsTree, (n) => n.props?.role === "tab");
-    const todayTab = tabButtons.find((b) => textContent(b) === "Today");
-    todayTab.props.onClick();
-    const hourlyBars = findNodes(settingsRoot.getTree(), (n) => n.props?.className === "t3x-st-bar-col");
+    const dayTab = tabButtons.find((b) => textContent(b) === "Day");
+    dayTab.props.onClick();
+    const hourlyBars = findNodes(
+      settingsRoot.getTree(),
+      (n) => typeof n.props?.className === "string" && n.props.className.split(" ").includes("t3x-st-col"),
+    );
     assert.equal(hourlyBars.length, 24);
 
     const projectsTab = findNodes(settingsRoot.getTree(), (n) => n.props?.role === "tab").find(
@@ -11679,7 +11682,51 @@ test("Storage.migrateThreadKey merges multi-day buckets, prototype-key models, a
   assert.equal(merged.visits, 1, "sameVisit avoids double-counting the promoted visit");
   assert.equal(merged.models.sonnet, 10_000);
   assert.equal(merged.models.opus, 5_000);
+  assert.equal(merged.hourly["9"], 15_000, "sparse per-thread hourly migrates & sums cleanly");
   assert.equal(Storage.getMetaMap(store)["local/existing"].title, "Saved Custom Title", "existing title never clobbered");
+
+  // Over-attributed per-thread hourly map (> entry.ms) & own prototype keys safely sanitized by getDayBucket
+  const rawDay2 = store.data.get(`day:${day2}`);
+  const corruptHourly = JSON.parse('{"0":4000,"1":4000,"24":1000,"-1":500,"__proto__":999,"constructor":500,"toString":500}');
+  const slightOverHourly = JSON.parse('{"10":60500,"__proto__":1,"constructor":2,"toString":3}');
+  const exactValidHourly = JSON.parse('{"10":60000,"__proto__":999,"constructor":888,"toString":777}');
+  store.data.set(`day:${day2}`, {
+    ...rawDay2,
+    threads: {
+      ...rawDay2.threads,
+      "local/corrupt-hr": {
+        ms: 5_000,
+        visits: 1,
+        firstAt: day2Wall,
+        lastAt: day2Wall + 5_000,
+        models: {},
+        hourly: corruptHourly,
+      },
+      "local/slight-over-hr": {
+        ms: 60_000,
+        visits: 1,
+        firstAt: day2Wall,
+        lastAt: day2Wall + 60_000,
+        models: {},
+        hourly: slightOverHourly,
+      },
+      "local/exact-valid-hr": {
+        ms: 60_000,
+        visits: 1,
+        firstAt: day2Wall,
+        lastAt: day2Wall + 60_000,
+        models: {},
+        hourly: exactValidHourly,
+      },
+    },
+  });
+  const sanitized = Storage.getDayBucket(store, day2);
+  assert.deepEqual(sanitized.threads["local/corrupt-hr"].hourly, {});
+  assert.deepEqual(sanitized.threads["local/slight-over-hr"].hourly, {}, "strict sum(hourly) <= ms drops even +500ms overage");
+  assert.deepEqual(sanitized.threads["local/exact-valid-hr"].hourly, { "10": 60_000 }, "exact sum(hourly) === ms preserved while prototype own keys stripped");
+  assert.equal(Object.prototype.hasOwnProperty.call(sanitized.threads["local/exact-valid-hr"].hourly, "__proto__"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(sanitized.threads["local/exact-valid-hr"].hourly, "constructor"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(sanitized.threads["local/exact-valid-hr"].hourly, "toString"), false);
 });
 
 test("New-thread draft promotion preserves continuous CornerPill timer across in-place replaceState, T3 0.1.14 React-key remount, sub-second send, multi-day draft, pause-resume, and background send", () => {
@@ -11967,6 +12014,682 @@ test("New-thread draft promotion preserves continuous CornerPill timer across in
     assert.equal(Storage.getMetaMap(storage)["raw:draft:D-handoff"], undefined);
     serverOv.unmount();
   });
+});
+
+test("Calendar period helpers (Mon-start weeks, clipped month weeks, year/leap/DST boundaries) and niceDurationTicks", () => {
+  // Monday-start week across year boundary (Thu 2026-12-31 -> Mon 2026-12-28 .. Sun 2027-01-03)
+  assert.equal(Logic.startOfWeekKey("2026-12-31"), "2026-12-28");
+  const crossYearWeek = Logic.periodDayKeys("week", "2026-12-31", "2027-01-02", []);
+  assert.equal(crossYearWeek.length, 7);
+  assert.equal(crossYearWeek[0], "2026-12-28");
+  assert.equal(crossYearWeek[6], "2027-01-03");
+
+  // Month weeks clipped strictly to month edges (Dec 2026: Tue Dec 1 .. Thu Dec 31 -> 5 weeks: 6,7,7,7,4 days)
+  const decWeeks = Logic.monthWeeks("2026-12-08");
+  assert.equal(decWeeks.length, 5);
+  assert.deepEqual(
+    decWeeks.map((w) => [w.startDay, w.endDay, w.dayCount]),
+    [
+      ["2026-12-01", "2026-12-06", 6],
+      ["2026-12-07", "2026-12-13", 7],
+      ["2026-12-14", "2026-12-20", 7],
+      ["2026-12-21", "2026-12-27", 7],
+      ["2026-12-28", "2026-12-31", 4],
+    ],
+  );
+  // Leap February 2024 (29 days) vs non-leap February 2026 (28 days)
+  const feb24 = Logic.periodDayKeys("month", "2024-02-15", "2026-12-08", []);
+  const feb26 = Logic.periodDayKeys("month", "2026-02-15", "2026-12-08", []);
+  assert.equal(feb24.length, 29);
+  assert.equal(feb24[28], "2024-02-29");
+  assert.equal(feb26.length, 28);
+  assert.equal(feb26[27], "2026-02-28");
+
+  // shiftPeriod never advances past todayKey's current period
+  assert.equal(Logic.shiftPeriod("day", "2026-12-08", -1, "2026-12-08"), "2026-12-07");
+  assert.equal(Logic.shiftPeriod("day", "2026-12-08", 5, "2026-12-08"), "2026-12-08");
+  assert.equal(Logic.shiftPeriod("week", "2026-12-08", -1, "2026-12-08"), "2026-11-30");
+  assert.equal(Logic.shiftPeriod("week", "2026-11-30", 1, "2026-12-08"), "2026-12-08");
+  assert.equal(Logic.shiftPeriod("month", "2026-01-15", -1, "2026-12-08"), "2025-12-01");
+  assert.equal(Logic.shiftPeriod("month", "2026-11-01", 2, "2026-12-08"), "2026-12-08");
+
+  // niceDurationTicks ladder (empty, tiny 90s, 38m, 3h, extreme multi-thousand hours)
+  assert.deepEqual(Logic.niceDurationTicks(0, 3_600_000), {
+    yMax: 3_600_000,
+    step: 1_800_000,
+    ticks: [0, 1_800_000, 3_600_000],
+  });
+  assert.deepEqual(Logic.niceDurationTicks(90_000, 3_600_000), {
+    yMax: 120_000,
+    step: 60_000,
+    ticks: [0, 60_000, 120_000],
+  });
+  assert.deepEqual(Logic.niceDurationTicks(38 * 60_000, 3_600_000), {
+    yMax: 40 * 60_000,
+    step: 20 * 60_000,
+    ticks: [0, 20 * 60_000, 40 * 60_000],
+  });
+  assert.equal(Logic.niceDurationTicks(10_000 * 3_600_000).yMax >= 10_000 * 3_600_000, true);
+  assert.equal(Logic.formatCompactDuration(0, "zh"), "0");
+  assert.equal(Logic.formatCompactDuration(30 * 60_000, "zh"), "30分");
+  assert.equal(Logic.formatCompactDuration(30 * 60_000, "en"), "30m");
+  assert.equal(Logic.formatCompactDuration(90 * 60_000, "zh"), "1小时30分");
+  assert.equal(Logic.formatCompactDuration(120 * 60_000, "en"), "2h");
+});
+
+test("buildChartModel handles per-project hourly stacks, pre-upgrade legacy days, stable color ranks, top-6+Other, solo rescale, and All monthly/yearly rollup", () => {
+  const meta = {
+    "env1/tA": { environmentId: "env1", threadId: "tA", projectId: "pA", projectTitle: "Alpha", model: "opus" },
+    "env1/tB": { environmentId: "env1", threadId: "tB", projectId: "pB", projectTitle: "Beta", model: "sonnet" },
+    "env1/tC": { environmentId: "env1", threadId: "tC", projectId: "pC", projectTitle: "Gamma", model: "opus" },
+    "env1/tD": { environmentId: "env1", threadId: "tD", projectId: "pD", projectTitle: "Delta", model: "opus" },
+    "env1/tE": { environmentId: "env1", threadId: "tE", projectId: "pE", projectTitle: "Epsilon", model: "opus" },
+    "env1/tF": { environmentId: "env1", threadId: "tF", projectId: "pF", projectTitle: "Zeta", model: "opus" },
+    "env1/tG": { environmentId: "env1", threadId: "tG", projectId: "pG", projectTitle: "Eta", model: "opus" },
+    "env1/tU": { environmentId: "env1", threadId: "tU", projectId: null, model: "haiku" },
+  };
+  const hArr = (pairs) => {
+    const a = new Array(24).fill(0);
+    for (const [h, v] of pairs) a[h] = v;
+    return a;
+  };
+  const buckets = {
+    // Fully pre-upgrade legacy day (no per-thread hourly maps!)
+    "2026-12-07": {
+      day: "2026-12-07",
+      totalMs: 3_600_000,
+      commits: 2,
+      threads: {
+        "env1/tA": { ms: 2_400_000, visits: 1, firstAt: 1, lastAt: 2, models: { opus: 2_400_000 }, hourly: {} },
+        "env1/tB": { ms: 1_200_000, visits: 1, firstAt: 1, lastAt: 2, models: { sonnet: 1_200_000 }, hourly: {} },
+      },
+      models: { opus: 2_400_000, sonnet: 1_200_000 },
+      hourlyMs: hArr([[10, 2_000_000], [14, 1_600_000]]),
+    },
+    // Partially pre-upgrade day (hour 10 has 600k legacy + 1200k attributed; hour 14 has 100% attributed + tiny <2% sliver)
+    "2026-12-08": {
+      day: "2026-12-08",
+      totalMs: 5_000_000,
+      commits: 8,
+      threads: {
+        "env1/tA": { ms: 2_000_000, visits: 2, firstAt: 1, lastAt: 2, models: { opus: 2_000_000 }, hourly: { "10": 1_200_000, "14": 800_000 } },
+        "env1/tB": { ms: 900_000, visits: 1, firstAt: 1, lastAt: 2, models: { sonnet: 900_000 }, hourly: { "14": 900_000 } },
+        "env1/tC": { ms: 500_000, visits: 1, firstAt: 1, lastAt: 2, models: { opus: 500_000 }, hourly: { "14": 500_000 } },
+        "env1/tD": { ms: 400_000, visits: 1, firstAt: 1, lastAt: 2, models: { opus: 400_000 }, hourly: { "14": 400_000 } },
+        "env1/tE": { ms: 300_000, visits: 1, firstAt: 1, lastAt: 2, models: { opus: 300_000 }, hourly: { "14": 300_000 } },
+        "env1/tF": { ms: 200_000, visits: 1, firstAt: 1, lastAt: 2, models: { opus: 200_000 }, hourly: { "14": 200_000 } },
+        "env1/tG": { ms: 60_000, visits: 1, firstAt: 1, lastAt: 2, models: { opus: 60_000 }, hourly: { "14": 60_000 } },
+        "env1/tU": { ms: 40_000, visits: 1, firstAt: 1, lastAt: 2, models: { haiku: 40_000 }, hourly: { "14": 40_000 } },
+      },
+      models: { opus: 4_060_000, sonnet: 900_000, haiku: 40_000 },
+      hourlyMs: hArr([[10, 1_800_000], [14, 3_200_000]]),
+    },
+  };
+
+  const ranks = Logic.rankProjectColors(buckets, meta, [], []);
+  assert.equal(ranks["env1:pA"], 1);
+  assert.equal(ranks["env1:pB"], 2);
+  assert.equal(ranks[Logic.UNASSIGNED_PROJECT_KEY], undefined, "unassigned never takes a hue slot");
+
+  // 1. Fully legacy day
+  const fullLegacy = Logic.buildChartModel(buckets, meta, [], [], {
+    granularity: "day",
+    anchorDay: "2026-12-07",
+    todayKey: "2026-12-08",
+    currentHour: 16,
+    colorRanks: ranks,
+    lang: "en",
+  });
+  assert.equal(fullLegacy.dayLegacyMode, "full");
+  assert.equal(fullLegacy.columns[10].legacyMs, 2_000_000);
+  assert.equal(fullLegacy.columns[10].totalMs, 2_000_000);
+  assert.equal(fullLegacy.series.length, 2, "legend still shows day's per-project totals");
+
+  // 2. Partial legacy day + top-6 + Other + Unassigned + color stability
+  const partialDay = Logic.buildChartModel(buckets, meta, [], [], {
+    granularity: "day",
+    anchorDay: "2026-12-08",
+    todayKey: "2026-12-08",
+    currentHour: 16,
+    colorRanks: ranks,
+    lang: "en",
+  });
+  assert.equal(partialDay.dayLegacyMode, "partial");
+  assert.equal(partialDay.columns[10].legacyMs, 600_000);
+  assert.equal(partialDay.columns[10].segments[0].key, "env1:pA");
+  assert.equal(partialDay.columns[10].segments[0].ms, 1_200_000);
+  assert.equal(partialDay.columns[16].isCurrent, true);
+  assert.equal(partialDay.columns[17].isFuture, true);
+  assert.ok(partialDay.series.some((s) => s.key === Logic.OTHER_PROJECT_KEY), "7th project folds into Other");
+  assert.ok(partialDay.series.some((s) => s.key === Logic.UNASSIGNED_PROJECT_KEY));
+  assert.equal(partialDay.peakHour, 14);
+
+  // 3. Week view keeps exact same color slots as Day view and marks future days Wed..Sun
+  const weekMixed = Logic.buildChartModel(buckets, meta, [], [], {
+    granularity: "week",
+    anchorDay: "2026-12-08",
+    todayKey: "2026-12-08",
+    colorRanks: ranks,
+    lang: "zh",
+  });
+  assert.equal(weekMixed.columns.length, 7);
+  assert.equal(weekMixed.colorSlots["env1:pA"], ranks["env1:pA"]);
+  assert.equal(weekMixed.colorSlots["env1:pB"], ranks["env1:pB"]);
+  assert.equal(weekMixed.columns[1].isCurrent, true);
+  assert.equal(weekMixed.columns[2].isFuture, true);
+  assert.equal(weekMixed.canNext, false);
+  assert.equal(weekMixed.canPrev, false);
+
+  // 4. Solo mode rescales yMax and filters aggregateBuckets Threads & Models while keeping Projects full
+  const weekSoloB = Logic.buildChartModel(buckets, meta, [], [], {
+    granularity: "week",
+    anchorDay: "2026-12-08",
+    todayKey: "2026-12-08",
+    soloKey: "env1:pB",
+    colorRanks: ranks,
+    lang: "en",
+  });
+  assert.ok(weekSoloB.yMax < weekMixed.yMax, "solo rescales yMax down to Beta's own max");
+  assert.equal(weekSoloB.totalMs, 2_100_000);
+  const aggSoloB = Logic.aggregateBuckets(buckets, meta, [], [], {
+    dayKeys: weekSoloB.periodDays,
+    todayKey: "2026-12-08",
+    projectKey: "env1:pB",
+  });
+  assert.equal(aggSoloB.totalMs, 2_100_000);
+  assert.equal(aggSoloB.byThread.length, 1);
+  assert.equal(aggSoloB.byThread[0].key, "env1/tB");
+  assert.deepEqual(aggSoloB.byModel.map((m) => m.model), ["sonnet"]);
+  assert.equal(aggSoloB.byProject.length, 8, "byProject still lists all projects for Breakdown");
+
+  // 5. All view switches to yearly buckets once span > 24 months
+  const multiYearBuckets = {
+    "2024-01-10": { day: "2024-01-10", totalMs: 600_000, commits: 1, threads: { "env1/tA": { ms: 600_000, visits: 1, firstAt: 1, lastAt: 2, models: {} } }, models: {}, hourlyMs: new Array(24).fill(0) },
+    "2026-12-08": { day: "2026-12-08", totalMs: 600_000, commits: 1, threads: { "env1/tA": { ms: 600_000, visits: 1, firstAt: 1, lastAt: 2, models: {} } }, models: {}, hourlyMs: new Array(24).fill(0) },
+  };
+  const allYearly = Logic.buildChartModel(multiYearBuckets, meta, [], [], {
+    granularity: "all",
+    anchorDay: "2026-12-08",
+    todayKey: "2026-12-08",
+    lang: "en",
+  });
+  assert.deepEqual(allYearly.columns.map((c) => c.label), ["2024", "2025", "2026"]);
+
+  // 6. soloHasUnattributedDay truth table + day-total consistency on legacy / missing-hourly buckets
+  const fullLegacySoloA = Logic.buildChartModel(buckets, meta, [], [], {
+    granularity: "day",
+    anchorDay: "2026-12-07",
+    todayKey: "2026-12-08",
+    soloKey: "env1:pA",
+    colorRanks: ranks,
+    lang: "en",
+  });
+  assert.equal(fullLegacySoloA.dayLegacyMode, "full");
+  assert.equal(fullLegacySoloA.soloHasUnattributedDay, true);
+  assert.equal(fullLegacySoloA.totalMs, 2_400_000, "full-legacy solo preserves day project total");
+
+  const fullLegacySoloAbsent = Logic.buildChartModel(buckets, meta, [], [], {
+    granularity: "day",
+    anchorDay: "2026-12-07",
+    todayKey: "2026-12-08",
+    soloKey: "env1:p3",
+    colorRanks: ranks,
+    lang: "en",
+  });
+  assert.equal(fullLegacySoloAbsent.soloHasUnattributedDay, false, "absent project on full-legacy day gets no false ghost bars");
+  assert.equal(fullLegacySoloAbsent.totalMs, 0);
+
+  // Partial legacy day (Dec 8): pA has 100% hourly attribution (no unattributed ms), while legacy remainder exists
+  const partialLegacySoloA = Logic.buildChartModel(buckets, meta, [], [], {
+    granularity: "day",
+    anchorDay: "2026-12-08",
+    todayKey: "2026-12-08",
+    soloKey: "env1:pA",
+    colorRanks: ranks,
+    lang: "en",
+  });
+  assert.equal(partialLegacySoloA.dayLegacyMode, "partial");
+  assert.equal(partialLegacySoloA.soloHasUnattributedDay, false, "fully-attributed solo project hides unrelated legacy remainder");
+  assert.equal(partialLegacySoloA.totalMs, 2_000_000);
+
+  // Day bucket with missing hourlyMs (all zeros) still reports dayBucket.totalMs in Row B
+  const missingHourlyBuckets = {
+    "2026-12-09": {
+      day: "2026-12-09",
+      totalMs: 1_200_000,
+      commits: 1,
+      threads: { "env1/tA": { ms: 1_200_000, visits: 1, firstAt: 1, lastAt: 2, models: {} } },
+      models: {},
+      hourlyMs: new Array(24).fill(0),
+    },
+  };
+  const missingHourlyDay = Logic.buildChartModel(missingHourlyBuckets, meta, [], [], {
+    granularity: "day",
+    anchorDay: "2026-12-09",
+    todayKey: "2026-12-09",
+    lang: "en",
+  });
+  assert.equal(missingHourlyDay.totalMs, 1_200_000);
+});
+
+test("Settings Overview card UI: granularity tabs, period stepping, hover readout, solo sync, Escape clear, and multi-env UUID badge", () => {
+  const origDateNow = Date.now;
+  const fakeNow = new Date(2026, 11, 9, 15, 30, 0, 0).getTime(); // Wed Dec 9 2026 15:30
+  Date.now = () => fakeNow;
+  try {
+    const mini = createMiniReact();
+    const storage = createMockStorage();
+    const day1 = new Date(2026, 11, 2, 11, 0, 0, 0).getTime(); // Previous week Wed Dec 2
+    const day2 = new Date(2026, 11, 9, 14, 0, 0, 0).getTime(); // Current week Wed Dec 9 14:00
+    Storage.commitSpan(storage, { key: "env-alpha-123456/t1", model: "opus", startedWallMs: day1, durationMs: 30 * 60_000, isNewVisit: true });
+    Storage.commitSpan(storage, { key: "env-alpha-123456/t1", model: "opus", startedWallMs: day2, durationMs: 60 * 60_000, isNewVisit: true });
+    Storage.commitSpan(storage, { key: "env-alpha-123456/t2", model: "sonnet", startedWallMs: day2 + 60_000, durationMs: 20 * 60_000, isNewVisit: true });
+    Storage.upsertThreadMeta(storage, "env-alpha-123456/t1", { environmentId: "env-alpha-123456", threadId: "t1", projectId: "p1", projectTitle: "Alpha", title: "Thread 1", model: "opus" });
+    Storage.upsertThreadMeta(storage, "env-alpha-123456/t2", { environmentId: "env-alpha-123456", threadId: "t2", projectId: "p2", projectTitle: "Beta", title: "Thread 2", model: "sonnet" });
+
+    let liveProjects = [
+      { environmentId: "env-alpha-123456", projectId: "p1", title: "Alpha" },
+      { environmentId: "env-alpha-123456", projectId: "p2", title: "Beta" },
+    ];
+    let version = 0;
+    const listeners = new Set();
+    const controller = {
+      getVersion: () => version,
+      subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+      notify: () => { version += 1; for (const fn of listeners) fn(); },
+      setSettingsMounted: () => {},
+    };
+    const Settings = UI.createSettingsComponent(
+      {
+        React: mini.React,
+        h: mini.h,
+        storage,
+        useLang: () => "en",
+        t: (_zh, en) => en,
+        agent: {
+          useThreads: () => [],
+          useProjects: () => liveProjects,
+        },
+      },
+      controller,
+    );
+    const root = mini.createRoot();
+    root.mount(Settings, { ui: {} });
+
+    // Default Week view has 7 columns, single-env hides UUID badge on Projects tab
+    const weekCols = findNodes(root.getTree(), (n) =>
+      String(n.props?.className || "").split(" ").includes("t3x-st-col"),
+    );
+    assert.equal(weekCols.length, 7);
+    const projectsTab = findNodes(root.getTree(), (n) => n.props?.role === "tab").find((b) => textContent(b) === "Projects");
+    projectsTab.props.onClick();
+    assert.equal(textContent(root.getTree()).includes("env-alph"), false, "single environment hides UUID badge");
+
+    // Step to Previous week -> Back button appears; click Back returns to current week
+    const prevBtn = findNodes(root.getTree(), (n) => n.props?.["aria-label"] === "Previous week")[0];
+    assert.equal(prevBtn.props.disabled, false);
+    prevBtn.props.onClick();
+    assert.ok(textContent(root.getTree()).includes("30m"));
+    const backBtn = findNodes(root.getTree(), (n) => String(n.props?.className || "").includes("t3x-st-back-btn"))[0];
+    assert.ok(backBtn);
+    backBtn.props.onClick();
+    assert.ok(textContent(root.getTree()).includes("1h 20m"));
+
+    // Hover Wednesday column (index 2) -> Row B switches to Wed Dec 9 readout
+    const wedCol = findNodes(root.getTree(), (n) =>
+      String(n.props?.className || "").split(" ").includes("t3x-st-col"),
+    )[2];
+    wedCol.props.onMouseEnter();
+    assert.ok(textContent(root.getTree()).includes("Wed Dec 9"));
+
+    // Click Beta chip in legend -> solos Beta (20m), Threads tab filters to Thread 2, Esc clears solo
+    const betaChip = findNodes(root.getTree(), (n) => n.tag === "button" && String(n.props?.className || "").includes("t3x-st-chip") && textContent(n).includes("Beta"))[0];
+    betaChip.props.onClick();
+    assert.equal(
+      findNodes(root.getTree(), (n) => n.tag === "button" && String(n.props?.className || "").includes("t3x-st-chip") && textContent(n).includes("Beta"))[0].props["aria-pressed"],
+      true,
+    );
+    const threadsTab = findNodes(root.getTree(), (n) => n.props?.role === "tab").find((b) => textContent(b) === "Threads");
+    threadsTab.props.onClick();
+    const afterSoloText = textContent(root.getTree());
+    assert.ok(afterSoloText.includes("Thread 2"));
+    assert.equal(afterSoloText.includes("Thread 1"), false, "Threads list filters to soloed project");
+
+    // Press Escape on chart card clears solo
+    const card = findNodes(root.getTree(), (n) => String(n.props?.className || "").includes("t3x-st-chart-card"))[0];
+    let stopped = false;
+    card.props.onKeyDown({ key: "Escape", preventDefault() {}, stopPropagation() { stopped = true; } });
+    assert.equal(stopped, true, "Escape clearing solo stops propagation so Settings modal stays open");
+    assert.ok(textContent(root.getTree()).includes("Thread 1"));
+
+    // Adding a second distinct environment displays shortened 8-char env badge with full ID in title
+    Storage.commitSpan(storage, { key: "env-beta-999999/t3", model: "opus", startedWallMs: day2, durationMs: 10 * 60_000, isNewVisit: true });
+    Storage.upsertThreadMeta(storage, "env-beta-999999/t3", { environmentId: "env-beta-999999", threadId: "t3", projectId: "p3", projectTitle: "Gamma" });
+    controller.notify();
+    findNodes(root.getTree(), (n) => n.props?.role === "tab").find((b) => textContent(b) === "Projects").props.onClick();
+    const envWraps = findNodes(root.getTree(), (n) => n.props?.className === "t3x-st-env-wrap");
+    assert.ok(envWraps.length >= 2);
+    assert.ok(envWraps.some((w) => w.props.title === "env-beta-999999" && textContent(w) === "env-beta"));
+
+    root.unmount();
+  } finally {
+    Date.now = origDateNow;
+  }
+});
+
+test("Codex high regressions: midnight rollover navigation, scoped native Escape, strict hourly sum, unattributed day coverage, overflow solo conservation, clock rollback avg, civil dates, and tablist keyboard nav", async () => {
+  // 1. Overflow solo conservation (P1 #5): soloing project #7 excludes it from Other in BOTH period & column
+  const meta8 = {};
+  const threads8 = {};
+  for (let i = 1; i <= 8; i += 1) {
+    meta8[`env1/t${i}`] = { environmentId: "env1", threadId: `t${i}`, projectId: `p${i}`, projectTitle: `Proj${i}`, model: "opus" };
+    threads8[`env1/t${i}`] = { ms: (100 - i * 10) * 1000, visits: 1, firstAt: 1, lastAt: 2, models: { opus: (100 - i * 10) * 1000 } };
+  }
+  // p7 = 30s, p8 = 20s -> without solo, Other = 50s; with solo on p7, p7 chip = 30s and Other chip = 20s in BOTH period & column
+  const buckets8 = {
+    "2026-12-09": {
+      day: "2026-12-09",
+      totalMs: Object.values(threads8).reduce((a, r) => a + r.ms, 0),
+      commits: 8,
+      threads: threads8,
+      models: {},
+      hourlyMs: new Array(24).fill(0),
+    },
+  };
+  const soloOverflow = Logic.buildChartModel(buckets8, meta8, [], [], {
+    granularity: "week",
+    anchorDay: "2026-12-09",
+    todayKey: "2026-12-09",
+    soloKey: "env1:p7",
+    lang: "en",
+  });
+  const p7Series = soloOverflow.series.find((s) => s.key === "env1:p7");
+  const otherSeries = soloOverflow.series.find((s) => s.key === Logic.OTHER_PROJECT_KEY);
+  assert.equal(p7Series.ms, 30_000);
+  assert.equal(otherSeries.ms, 20_000, "period Other excludes soloed overflow project");
+  const wedCol = soloOverflow.columns[2];
+  assert.equal(wedCol.seriesValues["env1:p7"], 30_000);
+  assert.equal(wedCol.seriesValues[Logic.OTHER_PROJECT_KEY], 20_000, "column Other matches period Other identically");
+  assert.equal(
+    soloOverflow.series.reduce((a, s) => a + s.ms, 0),
+    buckets8["2026-12-09"].totalMs,
+    "legend series totals conserve period total with zero double-counting",
+  );
+
+  // 2. Partial legacy day with NO stored hour remainder (P1 #4)
+  const partialNoHourBuckets = {
+    "2026-12-09": {
+      day: "2026-12-09",
+      totalMs: 120_000,
+      commits: 2,
+      threads: {
+        "env1/t1": { ms: 120_000, visits: 2, firstAt: 1, lastAt: 2, models: {}, hourly: { "14": 60_000 } },
+      },
+      models: {},
+      hourlyMs: Array.from({ length: 24 }, (_, h) => (h === 14 ? 60_000 : 0)),
+    },
+  };
+  const partialNoHourSolo = Logic.buildChartModel(partialNoHourBuckets, meta8, [], [], {
+    granularity: "day",
+    anchorDay: "2026-12-09",
+    todayKey: "2026-12-09",
+    soloKey: "env1:p1",
+    lang: "en",
+  });
+  assert.equal(partialNoHourSolo.totalMs, 120_000);
+  assert.equal(partialNoHourSolo.soloHasUnattributedDay, true);
+  assert.equal(partialNoHourSolo.soloHasGhostBars, false);
+  assert.equal(partialNoHourSolo.dayMissingHourlyMs, 60_000, "missing unplotted minute is explicitly surfaced");
+
+  // 3. Raw unsanitized over-attributed hourly map rejected by buildChartModel too (P1 #3)
+  const rawOverBuckets = {
+    "2026-12-09": {
+      day: "2026-12-09",
+      totalMs: 60_000,
+      commits: 1,
+      threads: {
+        "env1/t1": { ms: 60_000, visits: 1, firstAt: 1, lastAt: 2, models: {}, hourly: { "14": 60_500 } },
+      },
+      models: {},
+      hourlyMs: Array.from({ length: 24 }, (_, h) => (h === 14 ? 60_000 : 0)),
+    },
+  };
+  const rawOverDay = Logic.buildChartModel(rawOverBuckets, meta8, [], [], {
+    granularity: "day",
+    anchorDay: "2026-12-09",
+    todayKey: "2026-12-09",
+    lang: "en",
+  });
+  assert.equal(rawOverDay.totalMs, 60_000, "over-attributed thread hourly map never inflates Day total");
+
+  // 3b. Conflicting bucket.hourlyMs[13] vs thread.hourly["14"] never double-counts Day total (Codex R2 P1 #2)
+  const conflictHourlyBuckets = {
+    "2026-12-09": {
+      day: "2026-12-09",
+      totalMs: 60_000,
+      commits: 1,
+      threads: {
+        "env1/t1": { ms: 60_000, visits: 1, firstAt: 1, lastAt: 2, models: {}, hourly: { "14": 60_000 } },
+      },
+      models: {},
+      hourlyMs: Array.from({ length: 24 }, (_, h) => (h === 13 ? 60_000 : 0)),
+    },
+  };
+  const conflictDay = Logic.buildChartModel(conflictHourlyBuckets, meta8, [], [], {
+    granularity: "day",
+    anchorDay: "2026-12-09",
+    todayKey: "2026-12-09",
+    lang: "en",
+  });
+  assert.equal(conflictDay.totalMs, 60_000, "conflicting hourly slots never double-count 60s into 120s");
+  assert.equal(conflictDay.columns[13].legacyMs, 0, "legacy remainder bounded by bucketTotalMs - totalAttrDayMs");
+  assert.equal(conflictDay.columns[14].totalMs, 60_000);
+
+  // 4. Clock rollback behind recorded days in week (P1 #6)
+  const rollbackBuckets = {};
+  for (let d = 7; d <= 13; d += 1) {
+    const dk = `2026-12-${String(d).padStart(2, "0")}`;
+    rollbackBuckets[dk] = {
+      day: dk,
+      totalMs: 3_600_000,
+      commits: 1,
+      threads: { "env1/t1": { ms: 3_600_000, visits: 1, firstAt: 1, lastAt: 2, models: {} } },
+      models: {},
+      hourlyMs: new Array(24).fill(0),
+    };
+  }
+  const rollbackWeek = Logic.buildChartModel(rollbackBuckets, meta8, [], [], {
+    granularity: "week",
+    anchorDay: "2026-12-07",
+    todayKey: "2026-12-07", // clock rolled back to Monday after full week recorded
+    lang: "en",
+  });
+  assert.equal(rollbackWeek.elapsedDays, 7, "denominator includes all 7 recorded days in period");
+  assert.equal(rollbackWeek.avgMs, 3_600_000, "daily avg stays 1h, not 7h");
+  assert.equal(rollbackWeek.yMax, 3_600_000, "yMax stays 1h, not stretched to 16h");
+
+  // 5. Skipped civil date (Pacific/Apia 2011-12-30) never duplicates in Week/Month, and Day stepper skips nonexistent local date (P2 #1)
+  assert.equal(Logic.isValidDayKey("2011-12-30"), true);
+  assert.equal(Logic.shiftLocalDayKey("2011-12-31", -1), "2011-12-30");
+  const dec30Local = new Date(2011, 11, 30, 12, 0, 0, 0);
+  const dec30ExistsLocally =
+    dec30Local.getFullYear() === 2011 && dec30Local.getMonth() === 11 && dec30Local.getDate() === 30;
+  assert.equal(
+    Logic.shiftPeriod("day", "2011-12-31", -1, "2011-12-31"),
+    dec30ExistsLocally ? "2011-12-30" : "2011-12-29",
+  );
+  const apiaWeek = Logic.periodDayKeys("week", "2011-12-31", "2011-12-31", []);
+  assert.equal(new Set(apiaWeek).size, 7);
+  assert.deepEqual(apiaWeek, [
+    "2011-12-26", "2011-12-27", "2011-12-28", "2011-12-29", "2011-12-30", "2011-12-31", "2012-01-01",
+  ]);
+  const apiaDecWeeks = Logic.monthWeeks("2011-12-31");
+  const allApiaDecDays = apiaDecWeeks.flatMap((w) => w.days);
+  assert.equal(allApiaDecDays.length, 31);
+  assert.equal(new Set(allApiaDecDays).size, 31);
+
+  // 6. Midnight rollover navigation + Granularity tablist keyboard nav + Native document Escape scoping (P1 #1, P1 #2, P2 #2)
+  const origDateNow = Date.now;
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  let fakeNow = new Date(2026, 11, 6, 23, 55, 0, 0).getTime(); // Sun Dec 6, 2026 23:55
+  Date.now = () => fakeNow;
+  const docListeners = new Map();
+  const winListeners = new Map();
+  let mockOpenPopups = [];
+  globalThis.window = {
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, new Set());
+      winListeners.get(ev).add(fn);
+    },
+    removeEventListener(ev, fn) {
+      winListeners.get(ev)?.delete(fn);
+    },
+  };
+  globalThis.document = {
+    visibilityState: "visible",
+    body: { tagName: "BODY" },
+    querySelector: () => mockOpenPopups[0] || null,
+    querySelectorAll: () => mockOpenPopups,
+    addEventListener(ev, fn, cap) {
+      const k = `${ev}:${Boolean(cap)}`;
+      if (!docListeners.has(k)) docListeners.set(k, new Set());
+      docListeners.get(k).add(fn);
+    },
+    removeEventListener(ev, fn, cap) {
+      docListeners.get(`${ev}:${Boolean(cap)}`)?.delete(fn);
+    },
+  };
+
+  try {
+    const mini = createMiniReact();
+    const storage = createMockStorage();
+    const sunMs = new Date(2026, 11, 6, 15, 0, 0, 0).getTime(); // Sun Dec 6 (prev week once Mon arrives)
+    const prevSunMs = new Date(2026, 10, 29, 15, 0, 0, 0).getTime(); // Sun Nov 29 (2 weeks prior)
+    Storage.commitSpan(storage, { key: "env1/t1", model: "opus", startedWallMs: prevSunMs, durationMs: 20 * 60_000, isNewVisit: true });
+    Storage.commitSpan(storage, { key: "env1/t1", model: "opus", startedWallMs: sunMs, durationMs: 45 * 60_000, isNewVisit: true });
+    Storage.commitSpan(storage, { key: "env1/t2", model: "sonnet", startedWallMs: sunMs + 60_000, durationMs: 15 * 60_000, isNewVisit: true });
+    Storage.upsertThreadMeta(storage, "env1/t1", { environmentId: "env1", threadId: "t1", projectId: "p1", projectTitle: "Alpha", title: "T1", model: "opus" });
+    Storage.upsertThreadMeta(storage, "env1/t2", { environmentId: "env1", threadId: "t2", projectId: "p2", projectTitle: "Beta", title: "T2", model: "sonnet" });
+
+    let resolveConfirm = null;
+    const controller = {
+      getVersion: () => 0,
+      subscribe: () => () => {},
+      notify: () => {},
+      setSettingsMounted: () => {},
+    };
+    const Settings = UI.createSettingsComponent(
+      {
+        React: mini.React,
+        h: mini.h,
+        storage,
+        useLang: () => "en",
+        t: (_zh, en) => en,
+        confirm: () => new Promise((res) => { resolveConfirm = res; }),
+        agent: { useThreads: () => [], useProjects: () => [] },
+      },
+      controller,
+    );
+    const root = mini.createRoot();
+    root.mount(Settings, { ui: {} });
+
+    // On Sunday Dec 6, current week is Nov 30 – Dec 6
+    assert.ok(textContent(root.getTree()).includes("Nov 30"));
+
+    // Advance wall clock past midnight to Monday Dec 7 and switch Breakdown tab (triggers render with no storeVersion change)
+    fakeNow = new Date(2026, 11, 7, 0, 5, 0, 0).getTime();
+    const projTab = findNodes(root.getTree(), (n) => n.props?.role === "tab").find((b) => textContent(b) === "Projects");
+    projTab.props.onClick();
+    assert.ok(textContent(root.getTree()).includes("Dec 7"), "Overview automatically rolls over to new week Mon Dec 7");
+
+    // Clicking Previous week goes to Nov 30 – Dec 6 (NOT two weeks back!)
+    const prevWeekBtn = findNodes(root.getTree(), (n) => n.props?.["aria-label"] === "Previous week")[0];
+    prevWeekBtn.props.onClick();
+    assert.ok(textContent(root.getTree()).includes("Nov 30"), "first step after midnight goes to last week, not 2 weeks ago");
+
+    // Granularity tablist supports ArrowRight keyboard navigation (Week -> Month)
+    const weekTab = findNodes(root.getTree(), (n) => n.props?.id === "t3x-st-gran-tab-week")[0];
+    assert.equal(weekTab.props.tabIndex, 0);
+    weekTab.props.onKeyDown({ key: "ArrowRight", preventDefault() {} });
+    const monthTab = findNodes(root.getTree(), (n) => n.props?.id === "t3x-st-gran-tab-month")[0];
+    assert.equal(monthTab.props["aria-selected"], true);
+    assert.equal(monthTab.props.tabIndex, 0);
+    // Switch back to Week
+    monthTab.props.onKeyDown({ key: "ArrowLeft", preventDefault() {} });
+
+    // Solo Beta, then test native document capture Escape scoping
+    const betaChip = findNodes(root.getTree(), (n) => n.tag === "button" && String(n.props?.className || "").includes("t3x-st-chip") && textContent(n).includes("Beta"))[0];
+    betaChip.props.onClick();
+    // Wire mock refs onto overviewCardRef so native capture checks work
+    const overviewNode = findNodes(root.getTree(), (n) => String(n.props?.className || "").includes("t3x-st-chart-card"))[0];
+    const insideTarget = { closest: () => null };
+    const selectTarget = { closest: (sel) => (sel.includes("select") ? {} : null) };
+    overviewNode.props.ref.current = { contains: (t) => t === insideTarget || t === selectTarget };
+
+    const fireDocEsc = (target) => {
+      let stopped = false;
+      const ev = {
+        key: "Escape",
+        target,
+        preventDefault() {},
+        stopPropagation() { stopped = true; },
+        stopImmediatePropagation() { stopped = true; },
+      };
+      for (const fn of [...(docListeners.get("keydown:true") || [])]) fn(ev);
+      return stopped;
+    };
+
+    // 6a. Escape on document.body (outside Overview/Breakdown) does NOT clear solo
+    assert.equal(fireDocEsc(globalThis.document.body), false, "Escape outside Overview/Breakdown yields");
+    assert.ok(findNodes(root.getTree(), (n) => String(n.props?.className || "").includes("t3x-st-chart-card"))[0].props.className.includes("is-solo"));
+
+    // 6b. Escape on a select/popup target yields in BOTH document capture AND card bubble handlers!
+    assert.equal(fireDocEsc(selectTarget), false, "Escape on select/popup yields");
+    mockOpenPopups = [{ role: "listbox", getBoundingClientRect: () => ({ width: 180, height: 120 }) }];
+    assert.equal(fireDocEsc(insideTarget), false, "Escape while visible listbox open yields in capture");
+    let bubbleStopped = false;
+    overviewNode.props.onKeyDown({
+      key: "Escape",
+      target: insideTarget,
+      preventDefault() {},
+      stopPropagation() { bubbleStopped = true; },
+    });
+    assert.equal(bubbleStopped, false, "Escape while visible listbox open ALSO yields in Overview bubble handler");
+    assert.ok(
+      findNodes(root.getTree(), (n) => String(n.props?.className || "").includes("t3x-st-chart-card"))[0].props.className.includes("is-solo"),
+      "solo stays active when visible listbox handles Escape",
+    );
+    // Mounted-but-hidden / closed popups must NOT block Escape from clearing solo!
+    mockOpenPopups = [
+      { hidden: true },
+      { getAttribute: (k) => (k === "data-state" ? "closed" : null) },
+      { hasAttribute: (k) => k === "data-closed" },
+      { getBoundingClientRect: () => ({ width: 0, height: 0 }) },
+    ];
+
+    // 6c. Escape while host.confirm is pending yields
+    const clearBtn = findNodes(root.getTree(), (n) => n.tag === "button" && textContent(n).includes("Clear History"))[0];
+    const clearPromise = clearBtn.props.onClick();
+    assert.equal(fireDocEsc(insideTarget), false, "Escape while confirm dialog open yields");
+    resolveConfirm(false);
+    await clearPromise;
+
+    // 6d. Escape inside Overview card with no popup/confirm clears solo and stops propagation
+    assert.equal(fireDocEsc(insideTarget), true, "Escape inside Overview clears solo and stops propagation");
+    assert.equal(
+      findNodes(root.getTree(), (n) => String(n.props?.className || "").includes("t3x-st-chart-card"))[0].props.className.includes("is-solo"),
+      false,
+    );
+
+    root.unmount();
+    assert.equal(docListeners.get("keydown:true")?.size || 0, 0, "capture listener cleaned up on unmount");
+    assert.equal(winListeners.get("focus")?.size || 0, 0, "focus listener cleaned up on unmount");
+  } finally {
+    Date.now = origDateNow;
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+  }
 });
 
 // ---------------------------------------------------------------------------

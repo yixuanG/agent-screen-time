@@ -77,9 +77,10 @@ const ScreenTimeLogic = (() => {
     const mo = Number(m[2]);
     const d = Number(m[3]);
     if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
-    const dt = new Date(y, mo - 1, d, 12, 0, 0, 0);
-    dt.setFullYear(y, mo - 1, d);
-    if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) {
+    // Validate civil YYYY-MM-DD in UTC so skipped local civil dates (e.g. Pacific/Apia 2011-12-30) stay valid.
+    const dt = new Date(Date.UTC(y, mo - 1, d));
+    dt.setUTCFullYear(y, mo - 1, d);
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
       return null;
     }
     return { y, m: mo - 1, d };
@@ -303,14 +304,18 @@ const ScreenTimeLogic = (() => {
   }
 
   /**
-   * Shift a YYYY-MM-DD key by deltaDays using local calendar arithmetic (never +-86400000).
+   * Shift a YYYY-MM-DD key by deltaDays using pure Gregorian UTC civil-date arithmetic
+   * (immune to DST transitions and skipped local civil dates such as Pacific/Apia 2011-12-30).
    */
   function shiftLocalDayKey(dayKey, deltaDays) {
     const parts = parseDayKeyParts(dayKey);
     if (!parts || !Number.isFinite(deltaDays)) return dayKey;
-    const dt = new Date(parts.y, parts.m, parts.d + Math.trunc(deltaDays), 12, 0, 0, 0);
-    dt.setFullYear(parts.y, parts.m, parts.d + Math.trunc(deltaDays));
-    return localDayKey(dt.getTime());
+    const dt = new Date(Date.UTC(parts.y, parts.m, parts.d + Math.trunc(deltaDays)));
+    dt.setUTCFullYear(parts.y, parts.m, parts.d + Math.trunc(deltaDays));
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(dt.getUTCDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
   }
 
   function calendarDayDiffInclusive(startKey, endKey) {
@@ -479,13 +484,16 @@ const ScreenTimeLogic = (() => {
       }
     }
 
+    const sliceHourlyPairs = [];
     if (Array.isArray(slice?.hourlyDeltas)) {
       for (const pair of slice.hourlyDeltas) {
         if (Array.isArray(pair)) {
           const h = pair[0];
           const ms = pair[1];
           if (Number.isInteger(h) && h >= 0 && h < 24 && Number.isFinite(ms) && ms > 0) {
-            hourlyMs[h] += Math.round(ms);
+            const rounded = Math.round(ms);
+            hourlyMs[h] += rounded;
+            sliceHourlyPairs.push([h, rounded]);
           }
         }
       }
@@ -493,13 +501,36 @@ const ScreenTimeLogic = (() => {
       for (let h = 0; h < 24; h += 1) {
         const ms = slice.hourlyMs[h];
         if (Number.isFinite(ms) && ms > 0) {
-          hourlyMs[h] += Math.round(ms);
+          const rounded = Math.round(ms);
+          hourlyMs[h] += rounded;
+          sliceHourlyPairs.push([h, rounded]);
         }
       }
     }
 
     const modelKey =
       typeof opts?.model === "string" && opts.model.trim() ? opts.model.trim() : "unknown";
+
+    function cloneHourlyMap(rawHourly) {
+      const out = {};
+      if (rawHourly && typeof rawHourly === "object" && !Array.isArray(rawHourly)) {
+        for (const [hKey, hMs] of Object.entries(rawHourly)) {
+          const cleanKey = typeof hKey === "string" ? hKey.trim() : "";
+          const hNum = cleanKey ? Number(cleanKey) : NaN;
+          if (
+            Number.isInteger(hNum) &&
+            hNum >= 0 &&
+            hNum < 24 &&
+            String(hNum) === cleanKey &&
+            Number.isFinite(hMs) &&
+            hMs > 0
+          ) {
+            safeAddCount(out, cleanKey, Math.round(hMs));
+          }
+        }
+      }
+      return out;
+    }
 
     const nextThreads = {};
     if (src?.threads && typeof src.threads === "object" && !Array.isArray(src.threads)) {
@@ -513,12 +544,14 @@ const ScreenTimeLogic = (() => {
               }
             }
           }
+          const entryHourly = cloneHourlyMap(entry.hourly);
           safeSetOwn(nextThreads, k, {
             ms: Number.isFinite(entry.ms) && entry.ms >= 0 ? Math.round(entry.ms) : 0,
             visits: Number.isFinite(entry.visits) && entry.visits >= 0 ? Math.trunc(entry.visits) : 0,
             firstAt: Number.isFinite(entry.firstAt) && entry.firstAt > 0 ? Math.round(entry.firstAt) : 0,
             lastAt: Number.isFinite(entry.lastAt) && entry.lastAt > 0 ? Math.round(entry.lastAt) : 0,
             models: entryModels,
+            hourly: entryHourly,
           });
         }
       }
@@ -538,12 +571,17 @@ const ScreenTimeLogic = (() => {
         }
       }
       safeAddCount(prevModels, modelKey, dur);
+      const prevHourly = cloneHourlyMap(prev?.hourly);
+      for (const [h, hMs] of sliceHourlyPairs) {
+        safeAddCount(prevHourly, String(h), hMs);
+      }
       safeSetOwn(nextThreads, key, {
         ms: (prev ? prev.ms : 0) + dur,
         visits: (prev ? prev.visits : 0) + visitInc,
         firstAt: prev && prev.firstAt > 0 ? Math.min(prev.firstAt, sliceFirst) : sliceFirst,
         lastAt: prev && prev.lastAt > 0 ? Math.max(prev.lastAt, sliceLast) : sliceLast,
         models: prevModels,
+        hourly: prevHourly,
       });
     }
 
@@ -1695,37 +1733,52 @@ const ScreenTimeLogic = (() => {
     return false;
   }
 
-  /**
-   * Aggregate DayBuckets + meta + live threads/projects into dashboard view models.
-   */
-  function aggregateBuckets(buckets, metaMap, liveThreads, liveProjects, opts) {
-    const bucketMap = normalizeBucketMap(buckets);
+  const PROJECT_COLOR_COUNT = 8;
+  const MAX_VISIBLE_CHART_PROJECTS = 6;
+  const UNASSIGNED_PROJECT_KEY = "__unassigned__";
+  const OTHER_PROJECT_KEY = "__other__";
+  const LEGACY_SERIES_KEY = "__legacy__";
+  const NICE_DURATION_STEPS_MS = Object.freeze([
+    60_000,          // 1m
+    120_000,         // 2m
+    300_000,         // 5m
+    600_000,         // 10m
+    900_000,         // 15m
+    1_200_000,       // 20m
+    1_800_000,       // 30m
+    3_600_000,       // 1h
+    7_200_000,       // 2h
+    10_800_000,      // 3h
+    14_400_000,      // 4h
+    21_600_000,      // 6h
+    28_800_000,      // 8h
+    43_200_000,      // 12h
+    57_600_000,      // 16h
+    86_400_000,      // 24h
+    129_600_000,     // 36h
+    172_800_000,     // 48h
+    259_200_000,     // 72h
+    345_600_000,     // 96h
+    432_000_000,     // 120h
+    604_800_000,     // 168h
+    864_000_000,     // 240h
+    1_296_000_000,   // 360h
+    1_800_000_000,   // 500h
+    2_592_000_000,   // 720h
+  ]);
+
+  function buildThreadLookup(metaMap, liveThreads, liveProjects) {
     const meta = metaMap && typeof metaMap === "object" && !Array.isArray(metaMap) ? metaMap : {};
-    const options = opts && typeof opts === "object" ? opts : {};
-    const todayKey = isValidDayKey(options.todayKey) ? options.todayKey : localDayKey(Date.now());
-
-    const allKnownDaysSet = new Set();
-    for (const [d, b] of bucketMap.entries()) {
-      if (isNonEmptyBucket(b)) {
-        allKnownDaysSet.add(d);
-      }
-    }
-    const allKnownDays = Array.from(allKnownDaysSet).sort();
-
-    let selectedDays;
-    if (Array.isArray(options.dayKeys) && options.dayKeys.length > 0) {
-      selectedDays = options.dayKeys.filter(isValidDayKey).sort();
-    } else if (typeof options.range === "string" && options.range) {
-      selectedDays = dayRangeKeys(options.range, todayKey, allKnownDays);
-    } else {
-      selectedDays = Array.from(bucketMap.keys()).sort();
-      if (selectedDays.length === 0) selectedDays = [todayKey];
-    }
-
     const liveThreadsByKey = new Map();
     if (Array.isArray(liveThreads)) {
       for (const lt of liveThreads) {
-        if (lt && typeof lt.environmentId === "string" && lt.environmentId && typeof lt.threadId === "string" && lt.threadId) {
+        if (
+          lt &&
+          typeof lt.environmentId === "string" &&
+          lt.environmentId &&
+          typeof lt.threadId === "string" &&
+          lt.threadId
+        ) {
           const k = `${encodeURIComponent(lt.environmentId)}/${encodeURIComponent(lt.threadId)}`;
           liveThreadsByKey.set(k, lt);
         }
@@ -1746,30 +1799,144 @@ const ScreenTimeLogic = (() => {
         }
       }
     }
+    return { meta, liveThreadsByKey, liveProjByEnvAndId, liveProjById };
+  }
 
+  function resolveThreadProject(tKey, lookup) {
+    const lt = lookup.liveThreadsByKey.get(tKey) || null;
+    const rawMe = safeGetOwn(lookup.meta, tKey);
+    const me = rawMe && typeof rawMe === "object" ? rawMe : null;
+    const decoded = decodeCanonicalKey(tKey);
+
+    const environmentId =
+      (typeof lt?.environmentId === "string" && lt.environmentId) ||
+      (typeof me?.environmentId === "string" && me.environmentId) ||
+      decoded.environmentId ||
+      null;
+    const threadId =
+      (typeof lt?.threadId === "string" && lt.threadId) ||
+      (typeof me?.threadId === "string" && me.threadId) ||
+      decoded.threadId ||
+      null;
+    const projectId =
+      (typeof lt?.projectId === "string" && lt.projectId) ||
+      (typeof me?.projectId === "string" && me.projectId) ||
+      null;
+
+    const lp =
+      (environmentId && projectId
+        ? lookup.liveProjByEnvAndId.get(`${environmentId}\0${projectId}`)
+        : null) ||
+      (projectId ? lookup.liveProjById.get(projectId) : null) ||
+      null;
+
+    const projectTitle =
+      (typeof lp?.title === "string" && lp.title.trim()) ||
+      (typeof me?.projectTitle === "string" && me.projectTitle.trim()) ||
+      projectId ||
+      null;
+
+    const title =
+      (typeof lt?.title === "string" && lt.title.trim()) ||
+      (typeof me?.title === "string" && me.title.trim()) ||
+      threadId ||
+      (tKey.startsWith("raw:") ? tKey.slice(4) : tKey);
+
+    const model =
+      (typeof lt?.model === "string" && lt.model.trim()) ||
+      (typeof me?.model === "string" && me.model.trim()) ||
+      null;
+
+    const driver = (typeof me?.driver === "string" && me.driver.trim()) || null;
+    const openable = Boolean(environmentId && threadId);
+    const projectKey = projectId
+      ? environmentId
+        ? `${environmentId}:${projectId}`
+        : projectId
+      : UNASSIGNED_PROJECT_KEY;
+
+    return {
+      environmentId,
+      threadId,
+      projectId,
+      projectKey,
+      projectTitle,
+      title,
+      model,
+      driver,
+      openable,
+    };
+  }
+
+  /**
+   * Aggregate DayBuckets + meta + live threads/projects into dashboard view models.
+   */
+  function aggregateBuckets(buckets, metaMap, liveThreads, liveProjects, opts) {
+    const bucketMap = normalizeBucketMap(buckets);
+    const lookup = buildThreadLookup(metaMap, liveThreads, liveProjects);
+    const options = opts && typeof opts === "object" ? opts : {};
+    const todayKey = isValidDayKey(options.todayKey) ? options.todayKey : localDayKey(Date.now());
+    const projectFilter =
+      typeof options.projectKey === "string" && options.projectKey.trim()
+        ? options.projectKey.trim()
+        : null;
+
+    const allKnownDaysSet = new Set();
+    for (const [d, b] of bucketMap.entries()) {
+      if (isNonEmptyBucket(b)) {
+        allKnownDaysSet.add(d);
+      }
+    }
+    const allKnownDays = Array.from(allKnownDaysSet).sort();
+
+    let selectedDays;
+    if (Array.isArray(options.dayKeys) && options.dayKeys.length > 0) {
+      selectedDays = options.dayKeys.filter(isValidDayKey).sort();
+    } else if (typeof options.range === "string" && options.range) {
+      selectedDays = dayRangeKeys(options.range, todayKey, allKnownDays);
+    } else {
+      selectedDays = Array.from(bucketMap.keys()).sort();
+      if (selectedDays.length === 0) selectedDays = [todayKey];
+    }
+
+    let unfilteredTotalMs = 0;
     let totalMs = 0;
     let activeDays = 0;
     let totalCommits = 0;
     const dailySeries = [];
     const hourlySeries = new Array(24).fill(0);
     const threadAcc = new Map();
+    const filteredModelAcc = new Map();
     const modelAcc = new Map();
+    const resolvedCache = new Map();
+    const resolveCached = (tKey) => {
+      let info = resolvedCache.get(tKey);
+      if (!info) {
+        info = resolveThreadProject(tKey, lookup);
+        resolvedCache.set(tKey, info);
+      }
+      return info;
+    };
 
     for (const day of selectedDays) {
       const b = bucketMap.get(day);
-      const dayMs = Number.isFinite(b?.totalMs) && b.totalMs > 0 ? Math.round(b.totalMs) : 0;
+      const bucketTotalMs = Number.isFinite(b?.totalMs) && b.totalMs > 0 ? Math.round(b.totalMs) : 0;
       const dayCommits = Number.isFinite(b?.commits) && b.commits > 0 ? Math.trunc(b.commits) : 0;
 
-      totalMs += dayMs;
-      if (dayMs > 0) activeDays += 1;
+      unfilteredTotalMs += bucketTotalMs;
       totalCommits += dayCommits;
-      dailySeries.push({ day, ms: dayMs, commits: dayCommits });
 
-      if (Array.isArray(b?.hourlyMs)) {
-        for (let h = 0; h < 24; h += 1) {
-          const v = b.hourlyMs[h];
-          if (Number.isFinite(v) && v > 0) {
-            hourlySeries[h] += Math.round(v);
+      let dayFilteredMs = 0;
+      if (!projectFilter) {
+        totalMs += bucketTotalMs;
+        if (bucketTotalMs > 0) activeDays += 1;
+        dailySeries.push({ day, ms: bucketTotalMs, commits: dayCommits });
+        if (Array.isArray(b?.hourlyMs)) {
+          for (let h = 0; h < 24; h += 1) {
+            const v = b.hourlyMs[h];
+            if (Number.isFinite(v) && v > 0) {
+              hourlySeries[h] += Math.round(v);
+            }
           }
         }
       }
@@ -1804,6 +1971,37 @@ const ScreenTimeLogic = (() => {
             if (lastAt > 0) cur.lastAt = cur.lastAt > 0 ? Math.max(cur.lastAt, lastAt) : lastAt;
           }
 
+          if (projectFilter) {
+            const info = resolveCached(tKey);
+            if (info.projectKey === projectFilter) {
+              dayFilteredMs += ms;
+              if (entry.hourly && typeof entry.hourly === "object" && !Array.isArray(entry.hourly)) {
+                for (const [hKey, hMs] of Object.entries(entry.hourly)) {
+                  const hNum = Number(hKey);
+                  if (Number.isInteger(hNum) && hNum >= 0 && hNum < 24 && Number.isFinite(hMs) && hMs > 0) {
+                    hourlySeries[hNum] += Math.round(hMs);
+                  }
+                }
+              }
+              let entryModelSum = 0;
+              if (entry.models && typeof entry.models === "object" && !Array.isArray(entry.models)) {
+                for (const [mName, mMs] of Object.entries(entry.models)) {
+                  if (typeof mName === "string" && mName.trim() && Number.isFinite(mMs) && mMs > 0) {
+                    const cleanM = mName.trim();
+                    const roundedM = Math.round(mMs);
+                    filteredModelAcc.set(cleanM, (filteredModelAcc.get(cleanM) || 0) + roundedM);
+                    entryModelSum += roundedM;
+                  }
+                }
+              }
+              if (entryModelSum < ms) {
+                const rem = ms - entryModelSum;
+                const fallbackModel = info.model || "unknown";
+                filteredModelAcc.set(fallbackModel, (filteredModelAcc.get(fallbackModel) || 0) + rem);
+              }
+            }
+          }
+
           // Fallback model attribution if synthetic/repaired bucket omitted bucket-level models map
           if (bucketModelSum === 0 && ms > 0) {
             let entryModelSum = 0;
@@ -1818,16 +2016,18 @@ const ScreenTimeLogic = (() => {
               }
             }
             if (entryModelSum === 0) {
-              const lt = liveThreadsByKey.get(tKey);
-              const me = safeGetOwn(meta, tKey);
-              const fallbackModel =
-                (typeof lt?.model === "string" && lt.model.trim()) ||
-                (typeof me?.model === "string" && me.model.trim()) ||
-                "unknown";
+              const info = resolveCached(tKey);
+              const fallbackModel = info.model || "unknown";
               modelAcc.set(fallbackModel, (modelAcc.get(fallbackModel) || 0) + ms);
             }
           }
         }
+      }
+
+      if (projectFilter) {
+        totalMs += dayFilteredMs;
+        if (dayFilteredMs > 0) activeDays += 1;
+        dailySeries.push({ day, ms: dayFilteredMs, commits: dayCommits });
       }
     }
 
@@ -1840,8 +2040,9 @@ const ScreenTimeLogic = (() => {
       const rangeStart = selectedDays[0];
       const rangeEnd = selectedDays[selectedDays.length - 1];
       const effectiveStart = firstTrackedDay > rangeStart ? firstTrackedDay : rangeStart;
-      if (effectiveStart <= rangeEnd) {
-        calendarDaysInRange = calendarDayDiffInclusive(effectiveStart, rangeEnd);
+      const effectiveEnd = rangeEnd > todayKey ? todayKey : rangeEnd;
+      if (effectiveStart <= effectiveEnd) {
+        calendarDaysInRange = calendarDayDiffInclusive(effectiveStart, effectiveEnd);
         avgDailyMs = calendarDaysInRange > 0 ? Math.floor(totalMs / calendarDaysInRange) : 0;
       }
     }
@@ -1850,81 +2051,16 @@ const ScreenTimeLogic = (() => {
     const projectAcc = new Map();
 
     for (const [tKey, rec] of threadAcc.entries()) {
-      const lt = liveThreadsByKey.get(tKey) || null;
-      const rawMe = safeGetOwn(meta, tKey);
-      const me = rawMe && typeof rawMe === "object" ? rawMe : null;
-      const decoded = decodeCanonicalKey(tKey);
+      const info = resolveCached(tKey);
+      const projKey = info.projectKey;
 
-      const environmentId =
-        (typeof lt?.environmentId === "string" && lt.environmentId) ||
-        (typeof me?.environmentId === "string" && me.environmentId) ||
-        decoded.environmentId ||
-        null;
-      const threadId =
-        (typeof lt?.threadId === "string" && lt.threadId) ||
-        (typeof me?.threadId === "string" && me.threadId) ||
-        decoded.threadId ||
-        null;
-      const projectId =
-        (typeof lt?.projectId === "string" && lt.projectId) ||
-        (typeof me?.projectId === "string" && me.projectId) ||
-        null;
-
-      const lp =
-        (environmentId && projectId ? liveProjByEnvAndId.get(`${environmentId}\0${projectId}`) : null) ||
-        (projectId ? liveProjById.get(projectId) : null) ||
-        null;
-
-      const projectTitle =
-        (typeof lp?.title === "string" && lp.title.trim()) ||
-        (typeof me?.projectTitle === "string" && me.projectTitle.trim()) ||
-        projectId ||
-        null;
-
-      const title =
-        (typeof lt?.title === "string" && lt.title.trim()) ||
-        (typeof me?.title === "string" && me.title.trim()) ||
-        threadId ||
-        (tKey.startsWith("raw:") ? tKey.slice(4) : tKey);
-
-      const model =
-        (typeof lt?.model === "string" && lt.model.trim()) ||
-        (typeof me?.model === "string" && me.model.trim()) ||
-        null;
-
-      const driver = (typeof me?.driver === "string" && me.driver.trim()) || null;
-      const openable = Boolean(environmentId && threadId);
-      const share = totalMs > 0 ? rec.ms / totalMs : 0;
-
-      byThread.push({
-        key: tKey,
-        environmentId,
-        threadId,
-        projectId,
-        title,
-        projectTitle,
-        model,
-        driver,
-        openable,
-        ms: rec.ms,
-        visits: rec.visits,
-        firstAt: rec.firstAt,
-        lastAt: rec.lastAt,
-        share,
-      });
-
-      const projKey = projectId
-        ? environmentId
-          ? `${environmentId}:${projectId}`
-          : projectId
-        : "__unassigned__";
       const curProj = projectAcc.get(projKey);
       if (!curProj) {
         projectAcc.set(projKey, {
           key: projKey,
-          environmentId: projectId ? environmentId : null,
-          projectId,
-          title: projectTitle,
+          environmentId: info.projectId ? info.environmentId : null,
+          projectId: info.projectId,
+          title: info.projectTitle,
           ms: rec.ms,
           visits: rec.visits,
           threadCount: rec.ms > 0 ? 1 : 0,
@@ -1935,20 +2071,42 @@ const ScreenTimeLogic = (() => {
         curProj.visits += rec.visits;
         if (rec.ms > 0) curProj.threadCount += 1;
         if (rec.lastAt > curProj.lastAt) curProj.lastAt = rec.lastAt;
-        if (!curProj.title && projectTitle) curProj.title = projectTitle;
+        if (!curProj.title && info.projectTitle) curProj.title = info.projectTitle;
+      }
+
+      if (!projectFilter || projKey === projectFilter) {
+        byThread.push({
+          key: tKey,
+          environmentId: info.environmentId,
+          threadId: info.threadId,
+          projectId: info.projectId,
+          projectKey: projKey,
+          title: info.title,
+          projectTitle: info.projectTitle,
+          model: info.model,
+          driver: info.driver,
+          openable: info.openable,
+          ms: rec.ms,
+          visits: rec.visits,
+          firstAt: rec.firstAt,
+          lastAt: rec.lastAt,
+          share: totalMs > 0 ? rec.ms / totalMs : 0,
+        });
       }
     }
 
     byThread.sort((a, b) => b.ms - a.ms || b.lastAt - a.lastAt || a.key.localeCompare(b.key));
 
+    const projectShareDenom = unfilteredTotalMs > 0 ? unfilteredTotalMs : totalMs;
     const byProject = Array.from(projectAcc.values())
       .map((p) => ({
         ...p,
-        share: totalMs > 0 ? p.ms / totalMs : 0,
+        share: projectShareDenom > 0 ? p.ms / projectShareDenom : 0,
       }))
       .sort((a, b) => b.ms - a.ms || b.lastAt - a.lastAt || a.key.localeCompare(b.key));
 
-    const byModel = Array.from(modelAcc.entries())
+    const activeModelAcc = projectFilter ? filteredModelAcc : modelAcc;
+    const byModel = Array.from(activeModelAcc.entries())
       .filter(([, ms]) => ms > 0)
       .map(([model, ms]) => ({
         key: model,
@@ -1962,6 +2120,7 @@ const ScreenTimeLogic = (() => {
 
     return {
       totalMs,
+      unfilteredTotalMs,
       avgDailyMs,
       activeDays,
       calendarDaysInRange,
@@ -1972,6 +2131,959 @@ const ScreenTimeLogic = (() => {
       byThread,
       byProject,
       byModel,
+    };
+  }
+
+  /**
+   * Calendar period helpers (Monday-start weeks, clipped month weeks, DST-safe).
+   */
+  function dayOfWeekMon0(dayKey) {
+    const parts = parseDayKeyParts(dayKey);
+    if (!parts) return 0;
+    const dt = new Date(Date.UTC(parts.y, parts.m, parts.d));
+    dt.setUTCFullYear(parts.y, parts.m, parts.d);
+    return (dt.getUTCDay() + 6) % 7; // Mon=0 .. Sun=6
+  }
+
+  function startOfWeekKey(dayKey) {
+    if (!isValidDayKey(dayKey)) return localDayKey(Date.now());
+    return shiftLocalDayKey(dayKey, -dayOfWeekMon0(dayKey));
+  }
+
+  function startOfMonthKey(dayKey) {
+    const parts = parseDayKeyParts(dayKey);
+    if (!parts) return localDayKey(Date.now());
+    return `${parts.y}-${String(parts.m + 1).padStart(2, "0")}-01`;
+  }
+
+  function endOfMonthKey(dayKey) {
+    const parts = parseDayKeyParts(dayKey);
+    if (!parts) return localDayKey(Date.now());
+    const dt = new Date(Date.UTC(parts.y, parts.m + 1, 0));
+    dt.setUTCFullYear(parts.y, parts.m + 1, 0);
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(dt.getUTCDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  function monthWeeks(dayKey) {
+    const monthStart = startOfMonthKey(dayKey);
+    const monthEnd = endOfMonthKey(dayKey);
+    const weeks = [];
+    let curStart = monthStart;
+    let index = 1;
+    while (curStart <= monthEnd && index <= 7) {
+      const dow = dayOfWeekMon0(curStart);
+      const daysUntilSun = 6 - dow;
+      const weekEndCandidate = shiftLocalDayKey(curStart, daysUntilSun);
+      const curEnd = weekEndCandidate < monthEnd ? weekEndCandidate : monthEnd;
+      const days = [];
+      const count = calendarDayDiffInclusive(curStart, curEnd);
+      for (let i = 0; i < count; i += 1) {
+        days.push(shiftLocalDayKey(curStart, i));
+      }
+      weeks.push({
+        index,
+        startDay: curStart,
+        endDay: curEnd,
+        days,
+        dayCount: days.length,
+      });
+      curStart = shiftLocalDayKey(curEnd, 1);
+      index += 1;
+    }
+    return weeks;
+  }
+
+  function periodDayKeys(granularity, anchorDay, todayKey, allKnownDays) {
+    const safeToday = isValidDayKey(todayKey) ? todayKey : localDayKey(Date.now());
+    const safeAnchor = isValidDayKey(anchorDay) ? anchorDay : safeToday;
+    if (granularity === "day") {
+      return [safeAnchor];
+    }
+    if (granularity === "week") {
+      const mon = startOfWeekKey(safeAnchor);
+      const out = [];
+      for (let i = 0; i < 7; i += 1) {
+        out.push(shiftLocalDayKey(mon, i));
+      }
+      return out;
+    }
+    if (granularity === "month") {
+      const mStart = startOfMonthKey(safeAnchor);
+      const mEnd = endOfMonthKey(safeAnchor);
+      const count = calendarDayDiffInclusive(mStart, mEnd);
+      const out = [];
+      for (let i = 0; i < count; i += 1) {
+        out.push(shiftLocalDayKey(mStart, i));
+      }
+      return out;
+    }
+    return dayRangeKeys("all", safeToday, allKnownDays);
+  }
+
+  function existsLocally(dayKey) {
+    const p = parseDayKeyParts(dayKey);
+    if (!p) return false;
+    const dt = new Date(p.y, p.m, p.d, 12, 0, 0, 0);
+    dt.setFullYear(p.y, p.m, p.d);
+    return dt.getFullYear() === p.y && dt.getMonth() === p.m && dt.getDate() === p.d;
+  }
+
+  function shiftPeriod(granularity, anchorDay, delta, todayKey) {
+    const safeToday = isValidDayKey(todayKey) ? todayKey : localDayKey(Date.now());
+    const safeAnchor = isValidDayKey(anchorDay) ? anchorDay : safeToday;
+    const step = Number.isFinite(delta) ? Math.trunc(delta) : 0;
+    if (step === 0 || granularity === "all") return safeToday;
+
+    if (granularity === "day") {
+      const dir = step > 0 ? 1 : -1;
+      let next = shiftLocalDayKey(safeAnchor, step);
+      // Skip nonexistent local civil dates (e.g. Pacific/Apia 2011-12-30) when stepping Day by Day
+      for (let guard = 0; guard < 3 && !existsLocally(next); guard += 1) {
+        next = shiftLocalDayKey(next, dir);
+      }
+      return next > safeToday ? safeToday : next;
+    }
+    if (granularity === "week") {
+      const nextMon = shiftLocalDayKey(startOfWeekKey(safeAnchor), step * 7);
+      const curMon = startOfWeekKey(safeToday);
+      if (nextMon >= curMon) return safeToday;
+      return nextMon;
+    }
+    if (granularity === "month") {
+      const parts = parseDayKeyParts(safeAnchor);
+      const todayParts = parseDayKeyParts(safeToday);
+      if (!parts || !todayParts) return safeToday;
+      const dt = new Date(Date.UTC(parts.y, parts.m + step, 1));
+      dt.setUTCFullYear(parts.y, parts.m + step, 1);
+      const nextKey = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-01`;
+      const curMonthStart = startOfMonthKey(safeToday);
+      if (nextKey >= curMonthStart) return safeToday;
+      return nextKey;
+    }
+    return safeToday;
+  }
+
+  function niceDurationTicks(maxMs, defaultTopMs) {
+    const fallbackTop = Number.isFinite(defaultTopMs) && defaultTopMs > 0 ? defaultTopMs : 3_600_000;
+    if (!Number.isFinite(maxMs) || maxMs <= 0) {
+      const step = Math.round(fallbackTop / 2);
+      return { yMax: step * 2, step, ticks: [0, step, step * 2] };
+    }
+    for (const candidate of NICE_DURATION_STEPS_MS) {
+      if (candidate * 2 >= maxMs) {
+        return { yMax: candidate * 2, step: candidate, ticks: [0, candidate, candidate * 2] };
+      }
+    }
+    let step = NICE_DURATION_STEPS_MS[NICE_DURATION_STEPS_MS.length - 1];
+    while (step * 2 < maxMs) {
+      step *= 2;
+    }
+    return { yMax: step * 2, step, ticks: [0, step, step * 2] };
+  }
+
+  /**
+   * Compact duration formatter for Y-axis ticks & legend chips (rounds down, prevents layout reflow).
+   */
+  function formatCompactDuration(ms, lang) {
+    const isZh = typeof lang === "string" && lang.toLowerCase().startsWith("zh");
+    const safeMs = Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : 0;
+    const totalSec = Math.floor(safeMs / 1000);
+    if (totalSec === 0) return "0";
+    if (totalSec < 60) {
+      return isZh ? `${totalSec}秒` : `${totalSec}s`;
+    }
+    const totalMin = Math.floor(totalSec / 60);
+    if (totalMin < 60) {
+      return isZh ? `${totalMin}分` : `${totalMin}m`;
+    }
+    const hours = Math.floor(totalMin / 60);
+    const mins = totalMin % 60;
+    if (mins === 0) {
+      return isZh ? `${hours}小时` : `${hours}h`;
+    }
+    return isZh ? `${hours}小时${mins}分` : `${hours}h ${mins}m`;
+  }
+
+  /**
+   * Assign stable color slots (1..8) by all-time project rank across all loaded buckets.
+   */
+  function rankProjectColors(buckets, metaMap, liveThreads, liveProjects) {
+    const bucketMap = normalizeBucketMap(buckets);
+    const lookup = buildThreadLookup(metaMap, liveThreads, liveProjects);
+    const totals = new Map();
+    const resolvedCache = new Map();
+
+    for (const b of bucketMap.values()) {
+      if (!b?.threads || typeof b.threads !== "object" || Array.isArray(b.threads)) continue;
+      for (const [tKey, entry] of Object.entries(b.threads)) {
+        if (!entry || typeof entry !== "object") continue;
+        const ms = Number.isFinite(entry.ms) && entry.ms > 0 ? Math.round(entry.ms) : 0;
+        if (ms <= 0) continue;
+        let info = resolvedCache.get(tKey);
+        if (!info) {
+          info = resolveThreadProject(tKey, lookup);
+          resolvedCache.set(tKey, info);
+        }
+        if (info.projectKey === UNASSIGNED_PROJECT_KEY) continue;
+        const lastAt = Number.isFinite(entry.lastAt) && entry.lastAt > 0 ? Math.round(entry.lastAt) : 0;
+        const cur = totals.get(info.projectKey);
+        if (!cur) {
+          totals.set(info.projectKey, { key: info.projectKey, ms, lastAt });
+        } else {
+          cur.ms += ms;
+          if (lastAt > cur.lastAt) cur.lastAt = lastAt;
+        }
+      }
+    }
+
+    const ranked = Array.from(totals.values()).sort(
+      (a, b) => b.ms - a.ms || b.lastAt - a.lastAt || a.key.localeCompare(b.key),
+    );
+    const slotMap = {};
+    for (let i = 0; i < Math.min(PROJECT_COLOR_COUNT, ranked.length); i += 1) {
+      safeSetOwn(slotMap, ranked[i].key, i + 1);
+    }
+    return slotMap;
+  }
+
+  const EN_MONTH_SHORT = Object.freeze([
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+  ]);
+  const EN_WEEKDAY_SHORT = Object.freeze(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]);
+  const ZH_WEEKDAY_SHORT = Object.freeze(["周一", "周二", "周三", "周四", "周五", "周六", "周日"]);
+
+  function formatShortDate(dayKey, isZh) {
+    const p = parseDayKeyParts(dayKey);
+    if (!p) return dayKey;
+    return isZh ? `${p.m + 1}月${p.d}日` : `${EN_MONTH_SHORT[p.m]} ${p.d}`;
+  }
+
+  function formatDateSpan(startKey, endKey, isZh) {
+    const a = parseDayKeyParts(startKey);
+    const b = parseDayKeyParts(endKey);
+    if (!a || !b) return `${startKey}–${endKey}`;
+    if (startKey === endKey) return formatShortDate(startKey, isZh);
+    if (a.y === b.y && a.m === b.m) {
+      return isZh
+        ? `${a.m + 1}月${a.d}日–${b.d}日`
+        : `${EN_MONTH_SHORT[a.m]} ${a.d}–${b.d}`;
+    }
+    return isZh
+      ? `${a.m + 1}月${a.d}日–${b.m + 1}月${b.d}日`
+      : `${EN_MONTH_SHORT[a.m]} ${a.d} – ${EN_MONTH_SHORT[b.m]} ${b.d}`;
+  }
+
+  /**
+   * Build the complete pure view model for the unified Overview chart card.
+   */
+  function buildChartModel(buckets, metaMap, liveThreads, liveProjects, opts) {
+    const bucketMap = normalizeBucketMap(buckets);
+    const lookup = buildThreadLookup(metaMap, liveThreads, liveProjects);
+    const options = opts && typeof opts === "object" ? opts : {};
+    const isZh = typeof options.lang === "string" && options.lang.toLowerCase().startsWith("zh");
+    const granularity =
+      options.granularity === "day" ||
+      options.granularity === "week" ||
+      options.granularity === "month" ||
+      options.granularity === "all"
+        ? options.granularity
+        : "week";
+    const todayKey = isValidDayKey(options.todayKey) ? options.todayKey : localDayKey(Date.now());
+    const anchorDay = isValidDayKey(options.anchorDay) ? options.anchorDay : todayKey;
+    const currentHour =
+      Number.isInteger(options.currentHour) && options.currentHour >= 0 && options.currentHour < 24
+        ? options.currentHour
+        : new Date().getHours();
+    const soloKey =
+      typeof options.soloKey === "string" && options.soloKey.trim()
+        ? options.soloKey.trim()
+        : null;
+    const colorRanks =
+      options.colorRanks && typeof options.colorRanks === "object" && !Array.isArray(options.colorRanks)
+        ? options.colorRanks
+        : rankProjectColors(buckets, metaMap, liveThreads, liveProjects);
+
+    const allKnownDaysSet = new Set();
+    for (const [d, b] of bucketMap.entries()) {
+      if (isNonEmptyBucket(b)) allKnownDaysSet.add(d);
+    }
+    const allKnownDays = Array.from(allKnownDaysSet).sort();
+    const firstTrackedDay = allKnownDays.length > 0 ? allKnownDays[0] : null;
+    const lastTrackedDay = allKnownDays.length > 0 ? allKnownDays[allKnownDays.length - 1] : null;
+
+    const periodDays = periodDayKeys(granularity, anchorDay, todayKey, allKnownDays);
+    const periodStart = periodDays[0] || todayKey;
+    const periodEnd = periodDays[periodDays.length - 1] || todayKey;
+
+    const isCurrentPeriod =
+      granularity === "all" ||
+      (periodStart <= todayKey && todayKey <= periodEnd);
+    const canPrev =
+      granularity !== "all" && Boolean(firstTrackedDay && periodStart > firstTrackedDay);
+    const canNext = granularity !== "all" && periodEnd < todayKey;
+
+    let periodLabel = "";
+    let backLabel = "";
+    let prevLabel = "";
+    let nextLabel = "";
+    if (granularity === "day") {
+      const dow = dayOfWeekMon0(anchorDay);
+      const wd = isZh ? ZH_WEEKDAY_SHORT[dow] : EN_WEEKDAY_SHORT[dow];
+      const dateStr = formatShortDate(anchorDay, isZh);
+      periodLabel = isCurrentPeriod
+        ? isZh
+          ? `今天 · ${dateStr}`
+          : `Today · ${dateStr}`
+        : isZh
+          ? `${wd} · ${dateStr}`
+          : `${wd} · ${dateStr}`;
+      backLabel = isZh ? "回到今天" : "Today";
+      prevLabel = isZh ? "上一天" : "Previous day";
+      nextLabel = isZh ? "下一天" : "Next day";
+    } else if (granularity === "week") {
+      const span = formatDateSpan(periodStart, periodEnd, isZh);
+      periodLabel = isCurrentPeriod
+        ? isZh
+          ? `本周 · ${span}`
+          : `This week · ${span}`
+        : span;
+      backLabel = isZh ? "回到本周" : "This week";
+      prevLabel = isZh ? "上一周" : "Previous week";
+      nextLabel = isZh ? "下一周" : "Next week";
+    } else if (granularity === "month") {
+      const p = parseDayKeyParts(anchorDay);
+      const monthStr = p
+        ? isZh
+          ? `${p.y}年${p.m + 1}月`
+          : `${EN_MONTH_SHORT[p.m]} ${p.y}`
+        : anchorDay;
+      periodLabel = isCurrentPeriod
+        ? isZh
+          ? `本月 · ${monthStr}`
+          : `This month · ${monthStr}`
+        : monthStr;
+      backLabel = isZh ? "回到本月" : "This month";
+      prevLabel = isZh ? "上个月" : "Previous month";
+      nextLabel = isZh ? "下个月" : "Next month";
+    } else {
+      const firstP = firstTrackedDay ? parseDayKeyParts(firstTrackedDay) : null;
+      if (firstP) {
+        periodLabel = isZh
+          ? `全部记录 · ${firstP.y}年${firstP.m + 1}月起`
+          : `All time · Since ${EN_MONTH_SHORT[firstP.m]} ${firstP.y}`;
+      } else {
+        periodLabel = isZh ? "全部记录" : "All time";
+      }
+      backLabel = "";
+      prevLabel = "";
+      nextLabel = "";
+    }
+
+    const resolvedCache = new Map();
+    const resolveCached = (tKey) => {
+      let info = resolvedCache.get(tKey);
+      if (!info) {
+        info = resolveThreadProject(tKey, lookup);
+        resolvedCache.set(tKey, info);
+      }
+      return info;
+    };
+
+    // Collect period-level project totals & titles across all days in the period
+    const periodProjectAcc = new Map();
+    const allKnownProjectTitle = new Map();
+    const recordProjectMeta = (projKey, title, ms, lastAt) => {
+      if (title && !allKnownProjectTitle.has(projKey)) {
+        allKnownProjectTitle.set(projKey, title);
+      }
+      if (ms <= 0) return;
+      const cur = periodProjectAcc.get(projKey);
+      if (!cur) {
+        periodProjectAcc.set(projKey, { key: projKey, title: title || null, ms, lastAt });
+      } else {
+        cur.ms += ms;
+        if (lastAt > cur.lastAt) cur.lastAt = lastAt;
+        if (!cur.title && title) cur.title = title;
+      }
+    };
+
+    // Pre-scan all buckets for soloKey title fallback when soloed project has 0ms in current period
+    if (soloKey && soloKey !== UNASSIGNED_PROJECT_KEY && soloKey !== OTHER_PROJECT_KEY) {
+      for (const b of bucketMap.values()) {
+        if (!b?.threads || typeof b.threads !== "object") continue;
+        for (const tKey of Object.keys(b.threads)) {
+          const info = resolveCached(tKey);
+          if (info.projectKey === soloKey && info.projectTitle) {
+            allKnownProjectTitle.set(soloKey, info.projectTitle);
+            break;
+          }
+        }
+        if (allKnownProjectTitle.has(soloKey)) break;
+      }
+    }
+
+    for (const day of periodDays) {
+      const b = bucketMap.get(day);
+      if (!b?.threads || typeof b.threads !== "object" || Array.isArray(b.threads)) continue;
+      for (const [tKey, entry] of Object.entries(b.threads)) {
+        if (!entry || typeof entry !== "object") continue;
+        const ms = Number.isFinite(entry.ms) && entry.ms > 0 ? Math.round(entry.ms) : 0;
+        const lastAt = Number.isFinite(entry.lastAt) && entry.lastAt > 0 ? Math.round(entry.lastAt) : 0;
+        if (ms <= 0) continue;
+        const info = resolveCached(tKey);
+        recordProjectMeta(info.projectKey, info.projectTitle, ms, lastAt);
+      }
+    }
+
+    const periodProjectsSorted = Array.from(periodProjectAcc.values()).sort(
+      (a, b) => b.ms - a.ms || b.lastAt - a.lastAt || a.key.localeCompare(b.key),
+    );
+    const namedProjects = periodProjectsSorted.filter((p) => p.key !== UNASSIGNED_PROJECT_KEY);
+    const topNamed = namedProjects.slice(0, MAX_VISIBLE_CHART_PROJECTS);
+    // Exclude soloKey from overflowNamed so a soloed overflow project is never double-counted in Other
+    const overflowNamed = namedProjects
+      .slice(MAX_VISIBLE_CHART_PROJECTS)
+      .filter((p) => p.key !== soloKey);
+    const topNamedKeys = new Set(topNamed.map((p) => p.key));
+    const hasUnassigned = periodProjectAcc.has(UNASSIGNED_PROJECT_KEY);
+
+    // Assign stable color slots to visible named projects + soloKey (if outside top 6)
+    const usedSlots = new Set();
+    const periodSlotMap = {};
+    for (const p of topNamed) {
+      const rankSlot = safeGetOwn(colorRanks, p.key);
+      if (Number.isInteger(rankSlot) && rankSlot >= 1 && rankSlot <= PROJECT_COLOR_COUNT) {
+        safeSetOwn(periodSlotMap, p.key, rankSlot);
+        usedSlots.add(rankSlot);
+      }
+    }
+    const assignSlotFor = (projKey) => {
+      if (projKey === UNASSIGNED_PROJECT_KEY) return "unassigned";
+      if (projKey === OTHER_PROJECT_KEY) return "other";
+      const existing = safeGetOwn(periodSlotMap, projKey);
+      if (existing) return existing;
+      const rankSlot = safeGetOwn(colorRanks, projKey);
+      if (Number.isInteger(rankSlot) && rankSlot >= 1 && rankSlot <= PROJECT_COLOR_COUNT) {
+        safeSetOwn(periodSlotMap, projKey, rankSlot);
+        usedSlots.add(rankSlot);
+        return rankSlot;
+      }
+      for (let s = 1; s <= PROJECT_COLOR_COUNT; s += 1) {
+        if (!usedSlots.has(s)) {
+          usedSlots.add(s);
+          safeSetOwn(periodSlotMap, projKey, s);
+          return s;
+        }
+      }
+      safeSetOwn(periodSlotMap, projKey, 1);
+      return 1;
+    };
+    for (const p of topNamed) assignSlotFor(p.key);
+    if (soloKey && soloKey !== UNASSIGNED_PROJECT_KEY && soloKey !== OTHER_PROJECT_KEY) {
+      assignSlotFor(soloKey);
+    }
+
+    // Build series list for legend (ordered: topNamed -> soloKey if extra -> Other if overflow -> Unassigned if present)
+    const series = [];
+    for (const p of topNamed) {
+      series.push({
+        key: p.key,
+        title: p.title || p.key,
+        slot: assignSlotFor(p.key),
+        ms: p.ms,
+        isOther: false,
+        isUnassigned: false,
+      });
+    }
+    if (
+      soloKey &&
+      soloKey !== UNASSIGNED_PROJECT_KEY &&
+      soloKey !== OTHER_PROJECT_KEY &&
+      !topNamedKeys.has(soloKey)
+    ) {
+      const rec = periodProjectAcc.get(soloKey);
+      series.push({
+        key: soloKey,
+        title: rec?.title || allKnownProjectTitle.get(soloKey) || soloKey,
+        slot: assignSlotFor(soloKey),
+        ms: rec ? rec.ms : 0,
+        isOther: false,
+        isUnassigned: false,
+      });
+    }
+    if (overflowNamed.length > 0) {
+      const otherMs = overflowNamed.reduce((acc, p) => acc + p.ms, 0);
+      series.push({
+        key: OTHER_PROJECT_KEY,
+        title: isZh ? "其他" : "Other",
+        slot: "other",
+        ms: otherMs,
+        isOther: true,
+        isUnassigned: false,
+      });
+    }
+    if (hasUnassigned || soloKey === UNASSIGNED_PROJECT_KEY) {
+      const uRec = periodProjectAcc.get(UNASSIGNED_PROJECT_KEY);
+      series.push({
+        key: UNASSIGNED_PROJECT_KEY,
+        title: isZh ? "未归属项目" : "No project",
+        slot: "unassigned",
+        ms: uRec ? uRec.ms : 0,
+        isOther: false,
+        isUnassigned: true,
+      });
+    }
+
+    // Helper: accumulate threads across a list of dayKeys into { byProject, threadCount, totalBucketMs, legacyMs }
+    const aggregateDaysForColumn = (daysList) => {
+      const byProject = {};
+      const activeThreads = new Set();
+      let threadMsSum = 0;
+      let bucketMsSum = 0;
+      for (const d of daysList) {
+        const b = bucketMap.get(d);
+        if (!b) continue;
+        const bMs = Number.isFinite(b.totalMs) && b.totalMs > 0 ? Math.round(b.totalMs) : 0;
+        bucketMsSum += bMs;
+        if (b.threads && typeof b.threads === "object" && !Array.isArray(b.threads)) {
+          for (const [tKey, entry] of Object.entries(b.threads)) {
+            if (!entry || typeof entry !== "object") continue;
+            const ms = Number.isFinite(entry.ms) && entry.ms > 0 ? Math.round(entry.ms) : 0;
+            if (ms <= 0) continue;
+            const info = resolveCached(tKey);
+            if (!soloKey || info.projectKey === soloKey) {
+              activeThreads.add(tKey);
+            }
+            safeAddCount(byProject, info.projectKey, ms);
+            threadMsSum += ms;
+          }
+        }
+      }
+      const legacyMs = Math.max(0, bucketMsSum - threadMsSum);
+      return { byProject, threadCount: activeThreads.size, allTotalMs: threadMsSum + legacyMs, legacyMs };
+    };
+
+    // Build raw columns by granularity
+    const rawColumns = [];
+    let dayLegacyMode = "none";
+
+    if (granularity === "day") {
+      const b = bucketMap.get(anchorDay) || null;
+      const hourByProj = Array.from({ length: 24 }, () => ({}));
+      const hourThreads = Array.from({ length: 24 }, () => new Set());
+      let hasAnyThreadHourly = false;
+
+      if (b?.threads && typeof b.threads === "object" && !Array.isArray(b.threads)) {
+        for (const [tKey, entry] of Object.entries(b.threads)) {
+          if (!entry || typeof entry !== "object") continue;
+          if (!entry.hourly || typeof entry.hourly !== "object" || Array.isArray(entry.hourly)) {
+            continue;
+          }
+          const entryMs = Number.isFinite(entry.ms) && entry.ms > 0 ? Math.round(entry.ms) : 0;
+          if (entryMs <= 0) continue;
+          // Mirror storage.js:getDayBucket strict hourly sanitization for direct raw callers too
+          const validHours = [];
+          let entryHourlySum = 0;
+          for (const [hKey, hMs] of Object.entries(entry.hourly)) {
+            const cleanKey = typeof hKey === "string" ? hKey.trim() : "";
+            const hNum = cleanKey ? Number(cleanKey) : NaN;
+            if (
+              Number.isInteger(hNum) &&
+              hNum >= 0 &&
+              hNum < 24 &&
+              String(hNum) === cleanKey &&
+              Number.isFinite(hMs)
+            ) {
+              const rounded = Math.round(hMs);
+              if (rounded > 0) {
+                validHours.push([hNum, rounded]);
+                entryHourlySum += rounded;
+              }
+            }
+          }
+          if (validHours.length === 0 || entryHourlySum > entryMs) {
+            continue;
+          }
+          const info = resolveCached(tKey);
+          hasAnyThreadHourly = true;
+          for (const [hNum, rounded] of validHours) {
+            safeAddCount(hourByProj[hNum], info.projectKey, rounded);
+            if (!soloKey || info.projectKey === soloKey) {
+              hourThreads[hNum].add(tKey);
+            }
+          }
+        }
+      }
+
+      let anyHourLegacy = false;
+      const bucketTotalMs = Number.isFinite(b?.totalMs) && b.totalMs > 0 ? Math.round(b.totalMs) : 0;
+      const hourAttrSums = new Array(24).fill(0);
+      let totalAttrDayMs = 0;
+      for (let h = 0; h < 24; h += 1) {
+        let s = 0;
+        for (const v of Object.values(hourByProj[h])) s += v;
+        hourAttrSums[h] = s;
+        totalAttrDayMs += s;
+      }
+      // Bound unattributed hourly legacy remainder by day total minus attributed time
+      // so conflicting bucket.hourlyMs vs thread.hourly slots can never double-count totalMs.
+      let remainingLegacyBudget = Math.max(0, bucketTotalMs - totalAttrDayMs);
+      for (let h = 0; h < 24; h += 1) {
+        const bp = hourByProj[h];
+        const attrSum = hourAttrSums[h];
+        const bHour =
+          Array.isArray(b?.hourlyMs) && Number.isFinite(b.hourlyMs[h]) && b.hourlyMs[h] > 0
+            ? Math.round(b.hourlyMs[h])
+            : 0;
+        const rawLegacy = Math.max(0, bHour - attrSum);
+        const legacyMs = Math.min(rawLegacy, remainingLegacyBudget);
+        remainingLegacyBudget -= legacyMs;
+        if (legacyMs > 0) anyHourLegacy = true;
+        const allTotalMs = attrSum + legacyMs;
+        const hrPad = String(h).padStart(2, "0");
+        const nextHrPad = String((h + 1) % 24).padStart(2, "0");
+        const isCur = isCurrentPeriod && h === currentHour;
+        const isFixedTick = h === 0 || h === 6 || h === 12 || h === 18;
+        const showTick =
+          isCur ||
+          (isFixedTick && (!isCurrentPeriod || Math.abs(h - currentHour) > 1));
+        const isFut = isCurrentPeriod && h > currentHour && allTotalMs === 0;
+        rawColumns.push({
+          key: `h-${h}`,
+          hour: h,
+          label: showTick ? hrPad : "",
+          longLabel: `${hrPad}:00–${nextHrPad}:00`,
+          isCurrent: isCur,
+          isFuture: isFut,
+          dayCount: 1,
+          byProject: bp,
+          threadCount: hourThreads[h].size,
+          allTotalMs,
+          legacyMs,
+        });
+      }
+
+      if (!hasAnyThreadHourly && bucketTotalMs > 0) {
+        dayLegacyMode = "full";
+      } else if (anyHourLegacy) {
+        dayLegacyMode = "partial";
+      }
+    } else if (granularity === "week") {
+      for (let i = 0; i < periodDays.length; i += 1) {
+        const d = periodDays[i];
+        const aggCol = aggregateDaysForColumn([d]);
+        const wd = isZh ? ZH_WEEKDAY_SHORT[i] : EN_WEEKDAY_SHORT[i];
+        const dateStr = formatShortDate(d, isZh);
+        rawColumns.push({
+          key: d,
+          label: wd,
+          longLabel: `${wd} ${dateStr}`,
+          isCurrent: d === todayKey,
+          isFuture: d > todayKey && aggCol.allTotalMs === 0,
+          dayCount: 1,
+          byProject: aggCol.byProject,
+          threadCount: aggCol.threadCount,
+          allTotalMs: aggCol.allTotalMs,
+          legacyMs: aggCol.legacyMs,
+        });
+      }
+    } else if (granularity === "month") {
+      const weeks = monthWeeks(anchorDay);
+      for (const w of weeks) {
+        const aggCol = aggregateDaysForColumn(w.days);
+        const sP = parseDayKeyParts(w.startDay);
+        const eP = parseDayKeyParts(w.endDay);
+        const shortLabel =
+          sP && eP ? (sP.d === eP.d ? String(sP.d) : `${sP.d}–${eP.d}`) : `W${w.index}`;
+        const spanText = formatDateSpan(w.startDay, w.endDay, isZh);
+        const weekPrefix = isZh ? `第${w.index}周` : `W${w.index}`;
+        const partialSuffix =
+          w.dayCount < 7 ? (isZh ? `（${w.dayCount} 天）` : ` (${w.dayCount}d)`) : "";
+        rawColumns.push({
+          key: `${w.startDay}_${w.endDay}`,
+          label: shortLabel,
+          longLabel: `${weekPrefix} · ${spanText}${partialSuffix}`,
+          isCurrent: w.days.includes(todayKey),
+          isFuture: w.startDay > todayKey && aggCol.allTotalMs === 0,
+          dayCount: w.dayCount,
+          byProject: aggCol.byProject,
+          threadCount: aggCol.threadCount,
+          allTotalMs: aggCol.allTotalMs,
+          legacyMs: aggCol.legacyMs,
+        });
+      }
+    } else {
+      // "all": calendar months from first tracked month to current/latest month; years if > 24 months
+      const startParts = parseDayKeyParts(firstTrackedDay || todayKey);
+      const endKey = lastTrackedDay && lastTrackedDay > todayKey ? lastTrackedDay : todayKey;
+      const endParts = parseDayKeyParts(endKey);
+      const months = [];
+      if (startParts && endParts) {
+        let y = startParts.y;
+        let m = startParts.m;
+        while (y < endParts.y || (y === endParts.y && m <= endParts.m)) {
+          months.push({ y, m });
+          m += 1;
+          if (m >= 12) {
+            m = 0;
+            y += 1;
+          }
+          if (months.length > 240) break;
+        }
+      }
+      const todayParts = parseDayKeyParts(todayKey);
+
+      if (months.length <= 24) {
+        const spansMultipleYears = months.length > 0 && months[0].y !== months[months.length - 1].y;
+        for (let idx = 0; idx < months.length; idx += 1) {
+          const { y, m } = months[idx];
+          const mStart = `${y}-${String(m + 1).padStart(2, "0")}-01`;
+          const mEnd = endOfMonthKey(mStart);
+          const cnt = calendarDayDiffInclusive(mStart, mEnd);
+          const days = [];
+          for (let i = 0; i < cnt; i += 1) days.push(shiftLocalDayKey(mStart, i));
+          const aggCol = aggregateDaysForColumn(days);
+          const showYear = idx === 0 || (spansMultipleYears && m === 0);
+          const shortLbl = isZh
+            ? showYear
+              ? `${String(y).slice(-2)}/${m + 1}月`
+              : `${m + 1}月`
+            : showYear
+              ? `${EN_MONTH_SHORT[m]} '${String(y).slice(-2)}`
+              : EN_MONTH_SHORT[m];
+          const longLbl = isZh ? `${y}年${m + 1}月` : `${EN_MONTH_SHORT[m]} ${y}`;
+          const isCur = Boolean(todayParts && todayParts.y === y && todayParts.m === m);
+          rawColumns.push({
+            key: `${y}-${String(m + 1).padStart(2, "0")}`,
+            label: shortLbl,
+            longLabel: longLbl,
+            isCurrent: isCur,
+            isFuture: false,
+            dayCount: cnt,
+            byProject: aggCol.byProject,
+            threadCount: aggCol.threadCount,
+            allTotalMs: aggCol.allTotalMs,
+            legacyMs: aggCol.legacyMs,
+          });
+        }
+      } else {
+        const years = [];
+        for (let y = startParts.y; y <= endParts.y; y += 1) years.push(y);
+        for (const y of years) {
+          const yStart = `${y}-01-01`;
+          const yEnd = `${y}-12-31`;
+          const days = [];
+          for (const d of allKnownDays) {
+            if (d >= yStart && d <= yEnd) days.push(d);
+          }
+          const aggCol = aggregateDaysForColumn(days);
+          rawColumns.push({
+            key: String(y),
+            label: String(y),
+            longLabel: isZh ? `${y}年` : String(y),
+            isCurrent: Boolean(todayParts && todayParts.y === y),
+            isFuture: false,
+            dayCount: calendarDayDiffInclusive(yStart, yEnd),
+            byProject: aggCol.byProject,
+            threadCount: aggCol.threadCount,
+            allTotalMs: aggCol.allTotalMs,
+            legacyMs: aggCol.legacyMs,
+          });
+        }
+      }
+    }
+
+    // Build final column segments (visual + exact legend readout)
+    const columns = rawColumns.map((col) => {
+      // Compute exact series values for this column's legend readout
+      const seriesValues = {};
+      let otherExactMs = 0;
+      for (const [pKey, pMs] of Object.entries(col.byProject)) {
+        if (pMs <= 0) continue;
+        if (pKey === UNASSIGNED_PROJECT_KEY || topNamedKeys.has(pKey) || pKey === soloKey) {
+          safeAddCount(seriesValues, pKey, pMs);
+        } else {
+          otherExactMs += pMs;
+        }
+      }
+      if (otherExactMs > 0) {
+        safeSetOwn(seriesValues, OTHER_PROJECT_KEY, otherExactMs);
+      }
+
+      if (soloKey) {
+        const soloMs = safeGetOwn(col.byProject, soloKey) || 0;
+        const segments =
+          soloMs > 0
+            ? [{ key: soloKey, slot: assignSlotFor(soloKey), ms: soloMs }]
+            : [];
+        return {
+          ...col,
+          totalMs: soloMs,
+          segments,
+          seriesValues,
+        };
+      }
+
+      // Mixed mode: bottom->top order = topNamed (rank order) -> Other -> Unassigned (+ legacy on top)
+      const segments = [];
+      let foldedTinyMs = 0;
+      const denom = col.allTotalMs;
+      for (const p of topNamed) {
+        const pMs = safeGetOwn(col.byProject, p.key) || 0;
+        if (pMs <= 0) continue;
+        if (denom > 0 && pMs / denom < 0.02) {
+          foldedTinyMs += pMs;
+        } else {
+          segments.push({ key: p.key, slot: assignSlotFor(p.key), ms: pMs });
+        }
+      }
+      const visualOtherMs = otherExactMs + foldedTinyMs;
+      if (visualOtherMs > 0) {
+        segments.push({ key: OTHER_PROJECT_KEY, slot: "other", ms: visualOtherMs });
+      }
+      const unassignedMs = safeGetOwn(col.byProject, UNASSIGNED_PROJECT_KEY) || 0;
+      if (unassignedMs > 0) {
+        segments.push({ key: UNASSIGNED_PROJECT_KEY, slot: "unassigned", ms: unassignedMs });
+      }
+      return {
+        ...col,
+        totalMs: col.allTotalMs,
+        segments,
+        seriesValues,
+      };
+    });
+
+    // Compute scale top & averages
+    let maxBarMs = 0;
+    let colTotalSum = 0;
+    let peakHour = null;
+    let peakHourMs = 0;
+    const soloPeriodMs = soloKey ? periodProjectAcc.get(soloKey)?.ms || 0 : 0;
+    let soloHourlySum = 0;
+    let dayLegacyHourSum = 0;
+    if (granularity === "day") {
+      for (const col of columns) {
+        if (soloKey) soloHourlySum += col.totalMs;
+        dayLegacyHourSum += col.legacyMs || 0;
+      }
+    }
+    // Detect unattributed day time independently of whether per-hour legacy remainders exist
+    const soloUnattributedDayMs =
+      soloKey && granularity === "day" ? Math.max(0, soloPeriodMs - soloHourlySum) : 0;
+    const soloHasUnattributedDay = soloUnattributedDayMs > 0;
+    const soloHasGhostBars = soloHasUnattributedDay && dayLegacyHourSum > 0;
+
+    for (const col of columns) {
+      colTotalSum += col.totalMs;
+      const barTop = soloHasGhostBars ? col.totalMs + col.legacyMs : col.totalMs;
+      if (barTop > maxBarMs) maxBarMs = barTop;
+      if (granularity === "day" && col.totalMs > peakHourMs) {
+        peakHourMs = col.totalMs;
+        peakHour = col.hour;
+      }
+    }
+
+    // Keep card total consistent with day-level totals even on legacy or missing-hourly buckets
+    const dayBucketTotalMs =
+      granularity === "day"
+        ? (() => {
+            const db = bucketMap.get(anchorDay);
+            return Number.isFinite(db?.totalMs) && db.totalMs > 0 ? Math.round(db.totalMs) : 0;
+          })()
+        : 0;
+    const totalDisplayMs =
+      granularity === "day"
+        ? soloKey
+          ? Math.max(colTotalSum, soloPeriodMs)
+          : Math.max(colTotalSum, dayBucketTotalMs)
+        : colTotalSum;
+
+    // Missing hourly coverage: day total that cannot even be accounted for in hourly legacy bars
+    const dayMissingHourlyMs =
+      granularity === "day"
+        ? soloKey
+          ? Math.max(0, soloUnattributedDayMs - dayLegacyHourSum)
+          : Math.max(0, totalDisplayMs - colTotalSum)
+        : 0;
+
+    // Compute elapsed calendar days using the same window covered by totalDisplayMs
+    // (if the system clock rolled back behind already-recorded days in this period, extend effEnd to lastActivePeriodDay).
+    let lastActivePeriodDay = null;
+    for (let i = periodDays.length - 1; i >= 0; i -= 1) {
+      const d = periodDays[i];
+      const b = bucketMap.get(d);
+      if (b && isNonEmptyBucket(b)) {
+        lastActivePeriodDay = d;
+        break;
+      }
+    }
+    let elapsedDays = 0;
+    if (firstTrackedDay) {
+      const effStart = firstTrackedDay > periodStart ? firstTrackedDay : periodStart;
+      const baseEnd = periodEnd > todayKey ? todayKey : periodEnd;
+      const effEnd =
+        lastActivePeriodDay && lastActivePeriodDay > baseEnd ? lastActivePeriodDay : baseEnd;
+      if (effStart <= effEnd) {
+        elapsedDays = calendarDayDiffInclusive(effStart, effEnd);
+      }
+    }
+    const dailyAvgMs = elapsedDays > 0 ? Math.floor(totalDisplayMs / elapsedDays) : 0;
+
+    // Compute average reference line BEFORE niceDurationTicks so yMax always fits both bars & avg line
+    let avgMs = 0;
+    let avgUnit = "day";
+    if (granularity === "week" && elapsedDays > 0 && totalDisplayMs > 0) {
+      avgMs = dailyAvgMs;
+      avgUnit = "day";
+    } else if (granularity === "month" && elapsedDays >= 7 && totalDisplayMs > 0) {
+      avgMs = Math.round((totalDisplayMs / elapsedDays) * 7);
+      avgUnit = "week";
+    } else if (granularity === "all" && columns.length >= 2 && totalDisplayMs > 0) {
+      const elapsedCols = columns.filter((c) => !c.isFuture).length;
+      if (elapsedCols >= 2) {
+        avgMs = Math.floor(totalDisplayMs / elapsedCols);
+        avgUnit = columns[0]?.key && columns[0].key.length === 4 ? "year" : "month";
+      }
+    }
+
+    const defaultTopMs = granularity === "day" ? 3_600_000 : 14_400_000;
+    const { yMax, step, ticks } = niceDurationTicks(Math.max(maxBarMs, avgMs), defaultTopMs);
+
+    return {
+      granularity,
+      anchorDay,
+      periodDays,
+      periodStart,
+      periodEnd,
+      periodLabel,
+      backLabel,
+      prevLabel,
+      nextLabel,
+      isCurrentPeriod,
+      canPrev,
+      canNext,
+      soloKey,
+      soloSeries: soloKey ? series.find((s) => s.key === soloKey) || null : null,
+      dayLegacyMode,
+      soloHasUnattributedDay,
+      soloHasGhostBars,
+      dayMissingHourlyMs,
+      columns,
+      series,
+      totalMs: totalDisplayMs,
+      dailyAvgMs,
+      elapsedDays,
+      peakHour,
+      ticks,
+      yStep: step,
+      yMax,
+      avgMs,
+      avgUnit,
+      colorSlots: periodSlotMap,
     };
   }
 
@@ -4689,6 +5801,23 @@ const ScreenTimeLogic = (() => {
     applySliceToDayBucket,
     createTrackerEngine,
     dayRangeKeys,
+    PROJECT_COLOR_COUNT,
+    MAX_VISIBLE_CHART_PROJECTS,
+    UNASSIGNED_PROJECT_KEY,
+    OTHER_PROJECT_KEY,
+    LEGACY_SERIES_KEY,
+    dayOfWeekMon0,
+    startOfWeekKey,
+    startOfMonthKey,
+    endOfMonthKey,
+    monthWeeks,
+    periodDayKeys,
+    shiftPeriod,
+    niceDurationTicks,
+    formatCompactDuration,
+    rankProjectColors,
+    buildChartModel,
+    resolveThreadProject,
     aggregateBuckets,
     formatDuration,
     buildJsonExport,
