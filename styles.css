@@ -34,8 +34,17 @@ html.dark .t3x-st-root {
   font-variant-numeric: tabular-nums;
   line-height: 1;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
   opacity: 0.82;
   transition: opacity 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+/* Keep hit-testing on the stable <button> so C-flip stack key remounts (triggered by
+   capture-phase pointerdown/pointerup/pointermove activity re-anchors or cache updates)
+   never detach mousedown.target mid-click and swallow the click event. */
+.t3x-st-pill * {
+  pointer-events: none;
 }
 
 .t3x-st-pill:hover,

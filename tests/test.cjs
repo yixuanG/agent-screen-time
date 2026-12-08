@@ -486,6 +486,13 @@ test("styles.css uses T3 theme CSS variables, includes html.dark rules, and enfo
   assert.equal(/@property\b/i.test(css), false, "styles.css must never register @property animations");
   assert.ok(css.includes("@keyframes t3x-st-flip-on"));
   assert.ok(css.includes("@keyframes t3x-st-flip-off"));
+  // Keep pointer hit-testing on the stable <button class="t3x-st-pill"> so mid-click C-flip
+  // child stack remounts never detach mousedown.target and swallow clicks.
+  assert.match(
+    css,
+    /\.t3x-st-pill\s+\*\s*\{[^}]*pointer-events:\s*none\s*;/,
+    "styles.css must disable pointer-events on .t3x-st-pill descendants",
+  );
 });
 
 // ---------------------------------------------------------------------------
