@@ -16,12 +16,15 @@ html.dark .t3x-st-root {
   --t3x-st-dot-active: #4ade80;
 }
 
-/* Optional Corner Pill in chat.overlay */
+/* Optional Corner Pill in chat.overlay.
+   z-index: 49 stays above T3 Code right-panel surfaces (inline preview viewport: 30,
+   sheet drawer: 46, preview inside sheet: 47, PiP preview: 48) while remaining strictly
+   below modal dialogs, Settings modal, composer drawers (50), menus (130), and toasts. */
 .t3x-st-pill {
   position: fixed;
   right: 16px;
   bottom: 14px;
-  z-index: 20;
+  z-index: 49;
   display: inline-flex;
   align-items: center;
   gap: 6px;
