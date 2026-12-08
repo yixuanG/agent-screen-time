@@ -1725,6 +1725,155 @@ const ScreenTimeStorage = ((Logic) => {
   }
 
   /**
+   * Migrate all indexed day-bucket entries and slim meta from `fromKey` (e.g. `raw:draft:<id>`)
+   * into `toKey` (e.g. `<env>/<threadId>`) without losing time, model breakdowns, or invariants.
+   * Performs 0 day writes when `fromKey` has no committed spans, and at most 1 `meta` write.
+   * Never throws.
+   */
+  function migrateThreadKey(storage, fromKey, toKey, opts) {
+    try {
+      if (
+        !storage ||
+        typeof fromKey !== "string" ||
+        !fromKey ||
+        typeof toKey !== "string" ||
+        !toKey ||
+        fromKey === toKey
+      ) {
+        return { migratedDays: [], metaMigrated: false };
+      }
+      const options = opts && typeof opts === "object" ? opts : {};
+      const currentIndex = getIndex(storage);
+      const migratedDays = [];
+
+      for (const day of currentIndex.days) {
+        const bucket = getDayBucket(storage, day);
+        if (!bucket || !bucket.threads || !Logic.hasOwn(bucket.threads, fromKey)) {
+          continue;
+        }
+        const fromEntry = Logic.safeGetOwn(bucket.threads, fromKey);
+        const toEntry = Logic.hasOwn(bucket.threads, toKey)
+          ? Logic.safeGetOwn(bucket.threads, toKey)
+          : null;
+
+        const mergedMs = (toEntry ? toEntry.ms : 0) + fromEntry.ms;
+        let mergedVisits = (toEntry ? toEntry.visits : 0) + fromEntry.visits;
+        if (options.sameVisit && toEntry && toEntry.visits > 0 && fromEntry.visits > 0) {
+          mergedVisits = Math.max(1, mergedVisits - 1);
+        }
+        const mergedFirstAt =
+          toEntry && toEntry.firstAt > 0 && fromEntry.firstAt > 0
+            ? Math.min(toEntry.firstAt, fromEntry.firstAt)
+            : toEntry && toEntry.firstAt > 0
+              ? toEntry.firstAt
+              : fromEntry.firstAt;
+        const mergedLastAt = Math.max(toEntry ? toEntry.lastAt : 0, fromEntry.lastAt);
+
+        const mergedModels = {};
+        if (toEntry && toEntry.models) {
+          for (const [mName, mMs] of Object.entries(toEntry.models)) {
+            if (mMs > 0) Logic.safeAddCount(mergedModels, mName, mMs);
+          }
+        }
+        if (fromEntry.models) {
+          for (const [mName, mMs] of Object.entries(fromEntry.models)) {
+            if (mMs > 0) Logic.safeAddCount(mergedModels, mName, mMs);
+          }
+        }
+
+        const nextThreads = {};
+        for (const [k, entry] of Object.entries(bucket.threads)) {
+          if (k === fromKey || k === toKey) continue;
+          Logic.safeSetOwn(nextThreads, k, entry);
+        }
+        Logic.safeSetOwn(nextThreads, toKey, {
+          ms: mergedMs,
+          visits: mergedVisits,
+          firstAt: mergedFirstAt,
+          lastAt: mergedLastAt,
+          models: mergedModels,
+        });
+
+        const nextBucket = {
+          day: bucket.day,
+          totalMs: bucket.totalMs,
+          commits: bucket.commits,
+          threads: nextThreads,
+          models: bucket.models,
+          hourlyMs: bucket.hourlyMs,
+        };
+        safeStorageSet(storage, dayStorageKey(day), nextBucket);
+        noteDayWritten(storage, day);
+        migratedDays.push(day);
+      }
+
+      let metaMigrated = false;
+      const metaPatch =
+        options.metaPatch && typeof options.metaPatch === "object" ? options.metaPatch : null;
+      const currentMap = getMetaMap(storage);
+      const hasFromMeta = Logic.hasOwn(currentMap, fromKey);
+      const hasToMeta = Logic.hasOwn(currentMap, toKey);
+
+      if (hasFromMeta) {
+        const fromMeta = Logic.safeGetOwn(currentMap, fromKey);
+        const toMeta = hasToMeta ? Logic.safeGetOwn(currentMap, toKey) : null;
+        const candidate = sanitizeMetaEntry({
+          environmentId:
+            metaPatch && metaPatch.environmentId !== undefined
+              ? normNullableString(metaPatch.environmentId)
+              : (toMeta?.environmentId ?? fromMeta?.environmentId ?? null),
+          threadId:
+            metaPatch && metaPatch.threadId !== undefined
+              ? normNullableString(metaPatch.threadId)
+              : (toMeta?.threadId ?? fromMeta?.threadId ?? null),
+          projectId:
+            metaPatch && metaPatch.projectId !== undefined
+              ? normNullableString(metaPatch.projectId)
+              : (toMeta?.projectId ?? fromMeta?.projectId ?? null),
+          title:
+            metaPatch && metaPatch.title !== undefined
+              ? normNullableString(metaPatch.title)
+              : (toMeta?.title ?? fromMeta?.title ?? null),
+          projectTitle:
+            metaPatch && metaPatch.projectTitle !== undefined
+              ? normNullableString(metaPatch.projectTitle)
+              : (toMeta?.projectTitle ?? fromMeta?.projectTitle ?? null),
+          model:
+            metaPatch && metaPatch.model !== undefined
+              ? normNullableString(metaPatch.model)
+              : (toMeta?.model ?? fromMeta?.model ?? null),
+          driver:
+            metaPatch && metaPatch.driver !== undefined
+              ? normNullableString(metaPatch.driver)
+              : (toMeta?.driver ?? fromMeta?.driver ?? null),
+        });
+
+        const entries = Object.entries(currentMap).filter(([k]) => k !== fromKey);
+        if (!hasToMeta && candidate && entries.length >= MAX_META_ENTRIES) {
+          const dropCount = entries.length - MAX_META_ENTRIES + 1;
+          entries.splice(0, dropCount);
+        }
+        const nextMap = {};
+        for (const [k, v] of entries) {
+          Logic.safeSetOwn(nextMap, k, k === toKey && candidate ? candidate : v);
+        }
+        if (!hasToMeta && candidate) {
+          Logic.safeSetOwn(nextMap, toKey, candidate);
+        }
+        safeStorageSet(storage, KEY_META, nextMap);
+        journalWrite(storage, KEY_META);
+        metaMigrated = true;
+      } else if (metaPatch) {
+        metaMigrated = upsertThreadMeta(storage, toKey, metaPatch);
+      }
+
+      return { migratedDays, metaMigrated };
+    } catch {
+      return { migratedDays: [], metaMigrated: false };
+    }
+  }
+
+  /**
    * Batch-sync live thread titles and project titles from Settings dashboard in at most ONE write.
    */
   function batchSyncMetaTitles(storage, liveThreads, liveProjects) {
@@ -2412,6 +2561,7 @@ const ScreenTimeStorage = ((Logic) => {
     getThreadSavedMs,
     getMetaMap,
     commitSpan,
+    migrateThreadKey,
     upsertThreadMeta,
     batchSyncMetaTitles,
     countExpiredDays,

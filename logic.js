@@ -684,11 +684,80 @@ const ScreenTimeLogic = (() => {
     // before the long-session cap (`capMs`) continues the same visit instead of inflating visits.
     let pausedVisitKey = null;
     let pausedVisitContinued = false;
+    // Tracks whether a draft promotion (either unmount-before-flush or immediate React key swap
+    // after promoteDraftTarget) already committed a visit so the remounted saved overlay continues
+    // that visit without double-counting.
+    let lastClearedVisitContinued = false;
+    let promotedFromDraftKey = null;
     let spanSeq = 0;
 
     function clearPausedVisit() {
       pausedVisitKey = null;
       pausedVisitContinued = false;
+    }
+
+    function clearLastClearedVisit() {
+      lastClearedVisitContinued = false;
+      promotedFromDraftKey = null;
+    }
+
+    function isDraftMatchingSaved(draftIdentity, savedEnv, savedThreadId, savedThreadKey) {
+      if (!draftIdentity || draftIdentity.openable) return false;
+      if (typeof draftIdentity.threadKey !== "string" || !draftIdentity.threadKey) return false;
+      if (draftIdentity.environmentId && savedEnv && draftIdentity.environmentId !== savedEnv) {
+        return false;
+      }
+      if (savedThreadKey && draftIdentity.threadKey === savedThreadKey) return true;
+      if (savedEnv && savedThreadId) {
+        return (
+          draftIdentity.threadKey === `${savedEnv}:${savedThreadId}` ||
+          draftIdentity.threadKey === savedThreadId
+        );
+      }
+      return false;
+    }
+
+    function isRouteSameConversation(route, targetIdentity) {
+      if (!route || !targetIdentity) return false;
+      if (isRouteCompatibleWithTarget(route, targetIdentity)) return true;
+      return Boolean(
+        route.kind === "thread" &&
+          route.environmentId &&
+          route.threadId &&
+          isDraftMatchingSaved(targetIdentity, route.environmentId, route.threadId, null),
+      );
+    }
+
+    function rekeyOpenSpanOnPromote(prevKey, identity, nextModel, ts) {
+      if (pausedVisitKey === prevKey) {
+        pausedVisitKey = identity.key;
+      }
+      if (state.openSpan && state.openSpan.key === prevKey) {
+        state.openSpan.key = identity.key;
+        state.openSpan.identity = { ...identity };
+        if (!isEligible()) {
+          const wasContinuation = state.openSpan.continuation;
+          const committed = closeOpenSpan(ts.mono, "route_leave", false);
+          if (state.awaitingHumanResume && isInactivityPauseDriven()) {
+            pausedVisitKey = identity.key;
+            pausedVisitContinued = Boolean(wasContinuation || committed);
+          } else {
+            clearPausedVisit();
+          }
+        } else if (state.openSpan.model !== nextModel) {
+          const prevActivity = state.openSpan.lastActivityMono;
+          const wasContinuation = state.openSpan.continuation;
+          const committed = closeOpenSpan(ts.mono, "model_change", false);
+          if (isEligible()) {
+            openNewSpan(ts.wall, ts.mono, wasContinuation || committed, prevActivity);
+          } else if (state.awaitingHumanResume && isInactivityPauseDriven()) {
+            pausedVisitKey = identity.key;
+            pausedVisitContinued = Boolean(wasContinuation || committed);
+          }
+        }
+        return true;
+      }
+      return false;
     }
 
     function rememberLastTarget(identity) {
@@ -922,7 +991,7 @@ const ScreenTimeLogic = (() => {
       }
     }
 
-    function syncEligibilityPreservingIdle(wall, mono) {
+    function syncEligibilityPreservingIdle(wall, mono, continuation) {
       if (!isEligible() || state.openSpan) return;
       const idleLimit = effectiveIdleMs();
       if (lastHumanMono !== null && mono >= lastHumanMono) {
@@ -930,11 +999,11 @@ const ScreenTimeLogic = (() => {
           state.awaitingHumanResume = true;
           return;
         }
-        openNewSpan(wall, mono, false, lastHumanMono);
+        openNewSpan(wall, mono, Boolean(continuation), lastHumanMono);
         return;
       }
       lastHumanMono = mono;
-      openNewSpan(wall, mono, false, mono);
+      openNewSpan(wall, mono, Boolean(continuation), mono);
     }
 
     function setTarget(ownerId, identity, model, nowWall, nowMono) {
@@ -949,9 +1018,15 @@ const ScreenTimeLogic = (() => {
         const ts = resolveTimestamps(nowWall, nowMono);
         if (!ts) return;
         observe(ts.wall, ts.mono);
+        let clearedContinued = Boolean(
+          state.target && pausedVisitKey === state.target.key && pausedVisitContinued,
+        );
         if (state.openSpan) {
-          closeOpenSpan(ts.mono, "target_clear", false);
+          const wasCont = state.openSpan.continuation;
+          const committed = closeOpenSpan(ts.mono, "target_clear", false);
+          clearedContinued = Boolean(clearedContinued || wasCont || committed);
         }
+        lastClearedVisitContinued = clearedContinued;
         clearPausedVisit();
         state.ownerId = null;
         state.target = null;
@@ -964,26 +1039,37 @@ const ScreenTimeLogic = (() => {
       observe(ts.wall, ts.mono);
 
       const nextModel = typeof model === "string" && model.trim() ? model.trim() : null;
-      const prevKey = state.target ? state.target.key : null;
+      const prevTarget = state.target;
+      const prevKey = prevTarget ? prevTarget.key : null;
       const sameKey = prevKey === identity.key;
+      // Direct draft -> saved handoff while the draft target is still active (e.g. a new saved
+      // overlay takes ownership before the old draft overlay unmounts).
+      const isDirectDraftPromotion = Boolean(
+        !sameKey &&
+          prevTarget &&
+          identity.openable &&
+          isDraftMatchingSaved(prevTarget, identity.environmentId, identity.threadId, identity.threadKey),
+      );
       // A draft overlay that unmounted before its promotion was flushed remounts under the saved
-      // key of the same conversation: same threadKey, draft -> openable, compatible environment.
+      // key of the same conversation: compatible threadKey/threadId, draft -> openable, compatible env.
       const isDraftPromotionRemount = Boolean(
         !sameKey &&
           prevKey === null &&
-          lastTargetIdentity &&
-          !lastTargetIdentity.openable &&
           identity.openable &&
-          typeof lastTargetIdentity.threadKey === "string" &&
-          lastTargetIdentity.threadKey.length > 0 &&
-          identity.threadKey === lastTargetIdentity.threadKey &&
-          (!lastTargetIdentity.environmentId ||
-            !identity.environmentId ||
-            lastTargetIdentity.environmentId === identity.environmentId),
+          isDraftMatchingSaved(
+            lastTargetIdentity,
+            identity.environmentId,
+            identity.threadId,
+            identity.threadKey,
+          ),
+      );
+      const isPromotedKeyRemount = Boolean(
+        !sameKey && prevKey === null && promotedFromDraftKey === identity.key,
       );
       const isSameThreadRemount =
         (!sameKey && prevKey === null && lastTargetKey === identity.key) ||
-        isDraftPromotionRemount;
+        isDraftPromotionRemount ||
+        isDirectDraftPromotion;
       const sameModel = state.model === nextModel;
 
       rememberLastTarget(identity);
@@ -991,17 +1077,36 @@ const ScreenTimeLogic = (() => {
       state.target = { ...identity };
 
       if (!sameKey) {
+        state.model = nextModel;
+        if (isDirectDraftPromotion) {
+          clearLastClearedVisit();
+          promotedFromDraftKey = identity.key;
+          if (rekeyOpenSpanOnPromote(prevKey, identity, nextModel, ts)) {
+            return;
+          }
+          if (state.openSpan) {
+            closeOpenSpan(ts.mono, "target_change", false);
+          }
+          syncEligibilityPreservingIdle(ts.wall, ts.mono, false);
+          return;
+        }
         if (state.openSpan) {
           closeOpenSpan(ts.mono, "target_change", false);
         }
-        state.model = nextModel;
+        const carryContinuation = Boolean(
+          (isDraftPromotionRemount || isPromotedKeyRemount) && lastClearedVisitContinued,
+        );
+        clearLastClearedVisit();
         if (!isSameThreadRemount) {
           clearPausedVisit();
+        } else if (carryContinuation && state.awaitingHumanResume && isInactivityPauseDriven()) {
+          pausedVisitKey = identity.key;
+          pausedVisitContinued = true;
         }
         // Route/target changes alone are not human input: preserve awaitingHumanResume and
         // remaining idle age across programmatic navigation; genuine user clicks/shortcuts
         // clear the idle latch and refresh lastHumanMono via noteActivity().
-        syncEligibilityPreservingIdle(ts.wall, ts.mono);
+        syncEligibilityPreservingIdle(ts.wall, ts.mono, carryContinuation);
         return;
       }
 
@@ -1024,11 +1129,11 @@ const ScreenTimeLogic = (() => {
           }
         }
       } else if (isEligible() && !state.openSpan) {
-        syncEligibilityPreservingIdle(ts.wall, ts.mono);
+        syncEligibilityPreservingIdle(ts.wall, ts.mono, false);
       }
     }
 
-    function promoteDraftTarget(ownerId, identity, model, nowWall, nowMono) {
+    function promoteDraftTarget(ownerId, identity, model, nowWall, nowMono, nextRoute) {
       if (state.disposed) return false;
       if (state.ownerId !== ownerId || !state.target || state.target.openable) return false;
       const isValidIdentity =
@@ -1041,14 +1146,29 @@ const ScreenTimeLogic = (() => {
       if (!ts) return false;
       observe(ts.wall, ts.mono);
 
-      if (state.openSpan) {
-        closeOpenSpan(ts.mono, "target_change", false);
+      if (nextRoute !== undefined) {
+        state.route = normalizeRoute(nextRoute);
+        state.routeActive = state.route?.kind !== "non_thread";
       }
+
+      const prevKey = state.target.key;
       const nextModel = typeof model === "string" && model.trim() ? model.trim() : null;
       rememberLastTarget(identity);
       state.target = { ...identity };
       state.model = nextModel;
-      syncEligibilityPreservingIdle(ts.wall, ts.mono);
+      clearLastClearedVisit();
+      promotedFromDraftKey = identity.key;
+
+      // Re-key an active draft openSpan in-place so pressing Send never resets the live timer,
+      // drops sub-minSpanMs composing time, or splits one visit into an orphaned draft entry.
+      if (rekeyOpenSpanOnPromote(prevKey, identity, nextModel, ts)) {
+        return true;
+      }
+
+      if (state.openSpan) {
+        closeOpenSpan(ts.mono, "target_change", false);
+      }
+      syncEligibilityPreservingIdle(ts.wall, ts.mono, false);
       return true;
     }
 
@@ -1058,9 +1178,15 @@ const ScreenTimeLogic = (() => {
       const ts = resolveTimestamps(nowWall, nowMono);
       if (!ts) return;
       observe(ts.wall, ts.mono);
+      let clearedContinued = Boolean(
+        state.target && pausedVisitKey === state.target.key && pausedVisitContinued,
+      );
       if (state.openSpan) {
-        closeOpenSpan(ts.mono, "target_clear", false);
+        const wasCont = state.openSpan.continuation;
+        const committed = closeOpenSpan(ts.mono, "target_clear", false);
+        clearedContinued = Boolean(clearedContinued || wasCont || committed);
       }
+      lastClearedVisitContinued = clearedContinued;
       clearPausedVisit();
       state.ownerId = null;
       state.target = null;
@@ -1111,7 +1237,10 @@ const ScreenTimeLogic = (() => {
 
       if (!isEligible()) {
         if (state.openSpan) closeOpenSpan(ts.mono, "blur", false);
-        if (!next) clearPausedVisit();
+        if (!next) {
+          clearPausedVisit();
+          clearLastClearedVisit();
+        }
       } else if (!wasFocused && next) {
         syncEligibilityOnEnable(ts.wall, ts.mono);
       } else {
@@ -1134,7 +1263,10 @@ const ScreenTimeLogic = (() => {
       state.visible = next;
       if (!isEligible()) {
         if (state.openSpan) closeOpenSpan(ts.mono, "hidden", false);
-        if (!next) clearPausedVisit();
+        if (!next) {
+          clearPausedVisit();
+          clearLastClearedVisit();
+        }
       } else if (!wasVisible && next) {
         syncEligibilityOnEnable(ts.wall, ts.mono);
       } else {
@@ -1157,7 +1289,10 @@ const ScreenTimeLogic = (() => {
       state.enabled = next;
       if (!isEligible()) {
         if (state.openSpan) closeOpenSpan(ts.mono, "disabled", false);
-        if (!next) clearPausedVisit();
+        if (!next) {
+          clearPausedVisit();
+          clearLastClearedVisit();
+        }
       } else if (!wasEnabled && next) {
         syncEligibilityOnEnable(ts.wall, ts.mono);
       } else {
@@ -1175,7 +1310,10 @@ const ScreenTimeLogic = (() => {
       state.suspended = next;
       if (!isEligible()) {
         if (state.openSpan) closeOpenSpan(ts.mono, "suspended", false);
-        if (next) clearPausedVisit();
+        if (next) {
+          clearPausedVisit();
+          clearLastClearedVisit();
+        }
       } else {
         syncEligibilityPreservingIdle(ts.wall, ts.mono);
       }
@@ -1189,6 +1327,12 @@ const ScreenTimeLogic = (() => {
 
       state.route = normalizeRoute(route);
       state.routeActive = state.route?.kind !== "non_thread";
+      if (
+        !state.routeActive ||
+        (lastTargetIdentity && state.route && !isRouteSameConversation(state.route, lastTargetIdentity))
+      ) {
+        clearLastClearedVisit();
+      }
       if (
         !isEligible() ||
         (state.openSpan && !isRouteCompatibleWithTarget(state.route, state.openSpan.identity))

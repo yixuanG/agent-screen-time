@@ -2969,10 +2969,10 @@ test("Codex R2 #1: delayed Draft A -> Draft B handoff (1s not 6s), retained save
     const promoPill = rootPromo.rerender();
     assert.equal(
       visibleScreenTimeSlot(promoPill, 5_000).label,
-      "5s",
-      "CornerPill C-flip reflects promoted saved thread live time at +5s",
+      "9s",
+      "CornerPill C-flip carries continuous 4s draft + 5s promoted time without resetting to 0s",
     );
-    assert.ok(promoPill.props.title.includes("5s"));
+    assert.ok(promoPill.props.title.includes("9s"));
     rootPromo.update({
       threadKey: "local:preallocated-id",
       environmentId: "local",
@@ -2983,12 +2983,12 @@ test("Codex R2 #1: delayed Draft A -> Draft B handoff (1s not 6s), retained save
     globalThis.window.history.pushState(null, "", "#/");
 
     bucket = Storage.getDayBucket(storage, todayKey);
-    assert.equal(bucket.threads["raw:draft:D1"].ms, 4_000);
-    assert.equal(bucket.threads["raw:draft:D1"].visits, 1);
-    assert.equal(bucket.threads["local/preallocated-id"].ms, 7_000);
+    assert.equal(bucket.threads["raw:draft:D1"], undefined, "promoted draft leaves no orphaned raw:draft row");
+    assert.equal(bucket.threads["local/preallocated-id"].ms, 11_000);
     assert.equal(bucket.threads["local/preallocated-id"].visits, 1);
-    assert.equal(bucket.threads["local/preallocated-id"].models["promo-model-1"], 5_000);
+    assert.equal(bucket.threads["local/preallocated-id"].models["promo-model-1"], 9_000);
     assert.equal(bucket.threads["local/preallocated-id"].models["promo-model-2"], 2_000);
+    assert.equal(Storage.getMetaMap(storage)["raw:draft:D1"], undefined);
     assert.equal(Storage.getMetaMap(storage)["local/preallocated-id"].model, "promo-model-2");
 
     rootPromo.unmount();
@@ -4433,8 +4433,12 @@ test("Codex R4 #2: known saved, promoted, or previously-claimed draft composites
     const threads = Storage.getDayBucket(storage, todayKey).threads;
     assert.equal(threads["local/S"]?.ms, 1_000);
     assert.equal(threads["raw:draft:D"]?.ms, 2_000, "Saved remount credited 0ms to D and did not steal D");
-    assert.equal(threads["raw:draft:D2"]?.ms, 1_500, "Draft D remount credited 0ms to D2 and did not steal D2");
-    assert.equal(threads["local/provisional-d2"]?.ms, 1_200);
+    assert.equal(threads["raw:draft:D2"], undefined, "promoted D2 merged into local/provisional-d2 without orphan");
+    assert.equal(
+      threads["local/provisional-d2"]?.ms,
+      2_700,
+      "Draft D remount credited 0ms to D2; D2's 1.5s + promoted 1.2s merged cleanly into local/provisional-d2",
+    );
     assert.equal(threads["raw:draft:D3"]?.ms, 1_800, "Promoted remount credited 0ms to D3 and did not steal D3");
 
     draftD3.unmount();
@@ -4879,8 +4883,10 @@ test("Codex R5 #2: draft overlay remounting during promotion to its matching sav
         advance(4_000);
         globalThis.window.history.pushState(null, "", "#/settings");
 
-        assert.equal(threads()["raw:draft:D"]?.ms, 1_000, label);
-        assert.equal(threads()["local/preallocated"]?.ms, 4_000, label);
+        assert.equal(threads()["raw:draft:D"], undefined, label);
+        assert.equal(threads()["local/preallocated"]?.ms, 5_000, label);
+        assert.equal(threads()["local/preallocated"]?.visits, 1, label);
+        assert.equal(Storage.getMetaMap(storage)["raw:draft:D"], undefined, label);
         assert.equal(Storage.getMetaMap(storage)["local/preallocated"]?.threadId, "preallocated");
         next.unmount();
       });
@@ -5247,8 +5253,9 @@ test("Codex R6 #2: a draft overlay that unmounts before its replaceState promoti
         advance(4_000);
         globalThis.window.history.pushState(null, "", "#/settings");
 
-        assert.equal(threads()["raw:draft:D"]?.ms, Math.min(elapsed, capMs), label);
-        assert.equal(threads()["local/preallocated"]?.ms ?? 0, Math.max(capMs - elapsed, 0), label);
+        assert.equal(threads()["raw:draft:D"], undefined, label);
+        assert.equal(threads()["local/preallocated"]?.ms, capMs, label);
+        assert.equal(threads()["local/preallocated"]?.visits, 1, label);
         next.unmount();
       });
     }
@@ -11536,6 +11543,415 @@ test("Codex xhigh Round 2 #1-#8 regressions: stale ambiguity, hover rollback lat
     Date.now = origDateNow;
     performance.now = origPerfNow;
   }
+});
+
+test("Storage.migrateThreadKey merges multi-day buckets, prototype-key models, and slim meta without altering day totals or throwing", () => {
+  const store = createMockStorage();
+  const day1Wall = new Date(2026, 11, 7, 23, 59, 0, 0).getTime();
+  const day2Wall = new Date(2026, 11, 8, 9, 0, 0, 0).getTime();
+  const day1 = Logic.localDayKey(day1Wall);
+  const day2 = Logic.localDayKey(day2Wall);
+
+  Storage.commitSpan(store, {
+    key: "raw:draft:D-multi",
+    model: "__proto__",
+    startedWallMs: day1Wall,
+    durationMs: 30_000,
+    isNewVisit: true,
+  });
+  Storage.commitSpan(store, {
+    key: "raw:draft:D-multi",
+    model: "constructor",
+    startedWallMs: day2Wall,
+    durationMs: 20_000,
+    isNewVisit: false,
+  });
+  Storage.commitSpan(store, {
+    key: "local/other",
+    model: "sonnet",
+    startedWallMs: day2Wall + 60_000,
+    durationMs: 15_000,
+    isNewVisit: true,
+  });
+  Storage.upsertThreadMeta(store, "raw:draft:D-multi", {
+    environmentId: "local",
+    threadId: null,
+    projectId: "proj-crm",
+    model: "sonnet",
+    driver: "claudeAgent",
+  });
+
+  const beforeDay1Total = Storage.getDayBucket(store, day1).totalMs;
+  const beforeDay2Total = Storage.getDayBucket(store, day2).totalMs;
+  const beforeDay2Commits = Storage.getDayBucket(store, day2).commits;
+
+  store.resetWriteCount();
+  const res = Storage.migrateThreadKey(store, "raw:draft:D-multi", "local/thread-crm", {
+    metaPatch: {
+      environmentId: "local",
+      threadId: "thread-crm",
+      projectId: "proj-crm",
+      model: "opus",
+      driver: "claudeAgent",
+    },
+  });
+  assert.deepEqual(res.migratedDays, [day1, day2]);
+  assert.equal(res.metaMigrated, true);
+  // Strictly 1 write per affected day + 1 meta write (3 total)
+  assert.equal(store.writes.length, 3);
+
+  const b1 = Storage.getDayBucket(store, day1);
+  const b2 = Storage.getDayBucket(store, day2);
+  assert.equal(b1.totalMs, beforeDay1Total);
+  assert.equal(b2.totalMs, beforeDay2Total);
+  assert.equal(b2.commits, beforeDay2Commits);
+  assert.equal(b1.threads["raw:draft:D-multi"], undefined);
+  assert.equal(b2.threads["raw:draft:D-multi"], undefined);
+  assert.equal(b1.threads["local/thread-crm"].ms, 30_000);
+  assert.equal(b1.threads["local/thread-crm"].visits, 1);
+  assert.equal(Logic.safeGetOwn(b1.threads["local/thread-crm"].models, "__proto__"), 30_000);
+  assert.equal(b2.threads["local/thread-crm"].ms, 20_000);
+  assert.equal(b2.threads["local/thread-crm"].visits, 0);
+  assert.equal(Logic.safeGetOwn(b2.threads["local/thread-crm"].models, "constructor"), 20_000);
+  assert.equal(b2.threads["local/other"].ms, 15_000);
+
+  const meta = Storage.getMetaMap(store);
+  assert.equal(meta["raw:draft:D-multi"], undefined);
+  assert.equal(meta["local/thread-crm"].threadId, "thread-crm");
+  assert.equal(meta["local/thread-crm"].model, "opus");
+
+  // Idempotent second call does 0 writes
+  store.resetWriteCount();
+  const res2 = Storage.migrateThreadKey(store, "raw:draft:D-multi", "local/thread-crm", {
+    metaPatch: {
+      environmentId: "local",
+      threadId: "thread-crm",
+      projectId: "proj-crm",
+      model: "opus",
+      driver: "claudeAgent",
+    },
+  });
+  assert.deepEqual(res2, { migratedDays: [], metaMigrated: false });
+  assert.equal(store.writes.length, 0);
+
+  // Merging into an already-populated toKey preserves both entries and respects sameVisit
+  Storage.commitSpan(store, {
+    key: "raw:draft:D-merge",
+    model: "sonnet",
+    startedWallMs: day2Wall + 120_000,
+    durationMs: 10_000,
+    isNewVisit: true,
+  });
+  Storage.commitSpan(store, {
+    key: "local/existing",
+    model: "opus",
+    startedWallMs: day2Wall + 130_000,
+    durationMs: 5_000,
+    isNewVisit: true,
+  });
+  Storage.upsertThreadMeta(store, "local/existing", {
+    environmentId: "local",
+    threadId: "existing",
+    title: "Saved Custom Title",
+  });
+  Storage.upsertThreadMeta(store, "raw:draft:D-merge", {
+    environmentId: "local",
+    threadId: null,
+  });
+  Storage.migrateThreadKey(store, "raw:draft:D-merge", "local/existing", { sameVisit: true });
+  const merged = Storage.getDayBucket(store, day2).threads["local/existing"];
+  assert.equal(merged.ms, 15_000);
+  assert.equal(merged.visits, 1, "sameVisit avoids double-counting the promoted visit");
+  assert.equal(merged.models.sonnet, 10_000);
+  assert.equal(merged.models.opus, 5_000);
+  assert.equal(Storage.getMetaMap(store)["local/existing"].title, "Saved Custom Title", "existing title never clobbered");
+});
+
+test("New-thread draft promotion preserves continuous CornerPill timer across in-place replaceState, T3 0.1.14 React-key remount, sub-second send, multi-day draft, pause-resume, and background send", () => {
+  // 1. Exact user scenario + T3 Code 0.1.14 3-stage promotion (draft mount -> replaceState -> React-key unmount/remount)
+  withOverlayHarness("#/draft/D-new", ({ storage, advance, mountOverlay, keydown, threads }) => {
+    storage.set("prefs", { ...Storage.DEFAULT_PREFS, showCornerPill: true, inactivityPauseEnabled: true });
+
+    // User opens new draft, composes prompt for 36s, presses Send
+    const draftMount = mountOverlay({
+      threadKey: "local:crm-thread",
+      environmentId: "local",
+      projectId: "proj-crm",
+      model: "claude-opus-4-6",
+    });
+    advance(36_000);
+    keydown();
+
+    // T3 Code 0.1.14 promotes URL in-place before React-key swap
+    storage.resetWriteCount();
+    globalThis.window.history.replaceState(null, "", "#/local/crm-thread");
+    // In-place promotion with no prior draft commits costs 0 day-bucket writes (at most 1 meta write)
+    assert.equal(
+      storage.writes.filter((w) => w.key.startsWith("day:")).length,
+      0,
+      "in-place draft promotion must not close/split the open span into a day write",
+    );
+
+    const pillRightAfterPromote = draftMount.rerender();
+    assert.equal(visibleScreenTimeSlot(pillRightAfterPromote, 0).label, "36秒");
+    assert.ok(pillRightAfterPromote.props.title.includes("36秒"));
+
+    // React key changes from draftId -> threadKey: old mount unmounts, new server mount mounts
+    draftMount.unmount();
+    const serverMount = mountOverlay({
+      threadKey: "local:crm-thread",
+      environmentId: "local",
+      projectId: "proj-crm",
+      model: "claude-opus-4-6",
+      working: true,
+    });
+    advance(12_000);
+    const pillDuringRun = serverMount.rerender();
+    assert.equal(
+      visibleScreenTimeSlot(pillDuringRun, 12_000).label,
+      "48秒",
+      "CornerPill shows continuous 36s + 12s = 48s instead of resetting to 12s",
+    );
+    assert.ok(pillDuringRun.props.title.includes("48秒"));
+
+    globalThis.window.history.pushState(null, "", "#/settings");
+    assert.equal(threads()["raw:draft:D-new"], undefined, "no orphaned raw:draft entry");
+    assert.equal(threads()["local/crm-thread"].ms, 48_000);
+    assert.equal(threads()["local/crm-thread"].visits, 1, "single continuous visit across promote + remount");
+    assert.equal(Storage.getMetaMap(storage)["raw:draft:D-new"], undefined);
+    serverMount.unmount();
+  });
+
+  // 2. Sub-second (< 1000ms) composing before in-place promotion is preserved, not dropped by minSpanMs
+  withOverlayHarness("#/draft/D-fast", ({ storage, advance, mountOverlay, threads }) => {
+    storage.set("prefs", { ...Storage.DEFAULT_PREFS, showCornerPill: true });
+    const ov = mountOverlay({ threadKey: "local:fast-t", environmentId: "local", model: "sonnet" });
+    advance(600);
+    globalThis.window.history.replaceState(null, "", "#/local/fast-t");
+    advance(2_400);
+    globalThis.window.history.pushState(null, "", "#/settings");
+    assert.equal(threads()["raw:draft:D-fast"], undefined);
+    assert.equal(threads()["local/fast-t"].ms, 3_000, "600ms pre-send + 2400ms post-send preserved");
+    assert.equal(threads()["local/fast-t"].visits, 1);
+    ov.unmount();
+  });
+
+  // 3. Background send: user leaves draft to another thread after 40s, later opens promoted saved thread
+  withOverlayHarness("#/draft/D-bg", ({ storage, advance, mountOverlay, threads }) => {
+    storage.set("prefs", { ...Storage.DEFAULT_PREFS, showCornerPill: true });
+    const draftOv = mountOverlay({ threadKey: "local:bg-t", environmentId: "local", model: "opus" });
+    advance(40_000);
+    // User switches to another thread while prompt runs in background
+    globalThis.window.history.pushState(null, "", "#/local/other-t");
+    draftOv.unmount();
+    assert.equal(threads()["raw:draft:D-bg"]?.ms, 40_000);
+
+    const otherOv = mountOverlay({ threadKey: "local:other-t", environmentId: "local", model: "sonnet" });
+    advance(5_000);
+    globalThis.window.history.pushState(null, "", "#/local/bg-t");
+    otherOv.unmount();
+
+    // User opens the promoted saved thread: prior 40s migrates automatically
+    const savedOv = mountOverlay({ threadKey: "local:bg-t", environmentId: "local", model: "opus" });
+    advance(10_000);
+    const pill = savedOv.rerender();
+    assert.equal(visibleScreenTimeSlot(pill, 10_000).label, "50秒");
+    globalThis.window.history.pushState(null, "", "#/settings");
+    assert.equal(threads()["raw:draft:D-bg"], undefined);
+    assert.equal(threads()["local/bg-t"].ms, 50_000);
+    assert.equal(threads()["local/bg-t"].visits, 2, "returning from another thread counts as visit 2");
+    savedOv.unmount();
+  });
+
+  // 4. Draft paused by inactivity (>60s) then promoted programmatically stays paused at 1m and resumes as same visit
+  withOverlayHarness("#/draft/D-paused", ({ storage, advance, mountOverlay, keydown, threads }) => {
+    storage.set("prefs", { ...Storage.DEFAULT_PREFS, showCornerPill: true, inactivityPauseEnabled: true });
+    const ov = mountOverlay({ threadKey: "local:paused-t", environmentId: "local", model: "opus" });
+    advance(70_000); // auto-pauses at 60s
+    globalThis.window.history.replaceState(null, "", "#/local/paused-t");
+    const pausedPill = ov.rerender();
+    assert.equal(visibleScreenTimeSlot(pausedPill, 0).label, "1分钟");
+    assert.equal(visibleScreenTimeSlot(pausedPill, 0).paused, true);
+    advance(5_000); // no human input -> 0ms added
+    keydown(); // human resumes -> continues same visit!
+    advance(15_000);
+    globalThis.window.history.pushState(null, "", "#/settings");
+    assert.equal(threads()["raw:draft:D-paused"], undefined);
+    assert.equal(threads()["local/paused-t"].ms, 75_000);
+    assert.equal(threads()["local/paused-t"].visits, 1, "resume after in-place pause + promote keeps visits = 1");
+    ov.unmount();
+  });
+
+  // 5. Multi-day draft (composed across midnight, promoted on Day 2) migrates both days and CornerPill shows full total
+  {
+    const m = JSON.parse(read("plugin.json"));
+    const bundle = m.entries.web.map(read).join("\n;\n");
+    const activateExtension = new Function("host", `"use strict";\n${bundle}\n`);
+
+    const origWindow = globalThis.window;
+    const origDocument = globalThis.document;
+    const origDateNow = Date.now;
+    const origPerfNow = performance.now;
+    try {
+      let wall = new Date(2026, 11, 7, 23, 59, 30, 0).getTime();
+      let mono = 1_000;
+      Date.now = () => wall;
+      performance.now = () => mono;
+      const advance = (ms) => {
+        wall += ms;
+        mono += ms;
+      };
+      const day1 = Logic.localDayKey(wall);
+      const day2 = Logic.shiftLocalDayKey(day1, 1);
+
+      const winListeners = new Map();
+      const docListeners = new Map();
+      let focused = true;
+      const setHash = (url) => {
+        if (typeof url === "string") {
+          globalThis.window.location.hash = url.startsWith("#") ? url : `#${url}`;
+        }
+      };
+      globalThis.window = {
+        location: { pathname: "/", hash: "#/draft/D-mid" },
+        history: {
+          pushState: (_s, _t, url) => setHash(url),
+          replaceState: (_s, _t, url) => setHash(url),
+        },
+        addEventListener(evt, handler) {
+          if (!winListeners.has(evt)) winListeners.set(evt, new Set());
+          winListeners.get(evt).add(handler);
+        },
+        removeEventListener(evt, handler) {
+          winListeners.get(evt)?.delete(handler);
+        },
+      };
+      globalThis.document = {
+        hasFocus: () => focused,
+        visibilityState: "visible",
+        addEventListener(evt, handler) {
+          if (!docListeners.has(evt)) docListeners.set(evt, new Set());
+          docListeners.get(evt).add(handler);
+        },
+        removeEventListener(evt, handler) {
+          docListeners.get(evt)?.delete(handler);
+        },
+      };
+      const dispatchWin = (evt) => {
+        if (evt === "blur") focused = false;
+        if (evt === "focus") focused = true;
+        for (const fn of Array.from(winListeners.get(evt) || [])) fn({ isTrusted: true });
+      };
+
+      const mini = createDeferrableMiniReact();
+      const storage = createMockStorage();
+      storage.set("prefs", {
+        ...Storage.DEFAULT_PREFS,
+        showCornerPill: true,
+        inactivityPauseEnabled: false,
+      });
+      let Overlay = null;
+      const dispose = activateExtension({
+        React: mini.React,
+        h: mini.h,
+        storage,
+        useLang: () => "en",
+        t: (_zh, en) => en,
+        register(slot, Comp) {
+          if (slot === "chat.overlay") Overlay = Comp;
+          return () => {};
+        },
+        settings: () => () => {},
+      });
+      try {
+        const root = mini.createRoot();
+        root.mount(Overlay, { threadKey: "local:mid-t", environmentId: "local", model: "opus" });
+        advance(40_000); // 23:59:30 -> 00:00:10 (30s Day 1 + 10s Day 2)
+        dispatchWin("blur");
+        advance(20_000);
+        dispatchWin("focus");
+        advance(15_000); // 15s open on Day 2
+        globalThis.window.history.replaceState(null, "", "#/local/mid-t");
+        const pill = root.rerender();
+        assert.equal(visibleScreenTimeSlot(pill, 0).label, "55s", "Day1 30s + Day2 10s + live 15s = 55s");
+        assert.ok(pill.props.title.includes("55s"), pill.props.title);
+        assert.ok(pill.props.title.includes("25s"), pill.props.title);
+
+        globalThis.window.history.pushState(null, "", "#/settings");
+        assert.equal(Storage.getDayBucket(storage, day1).threads["raw:draft:D-mid"], undefined);
+        assert.equal(Storage.getDayBucket(storage, day2).threads["raw:draft:D-mid"], undefined);
+        assert.equal(Storage.getDayBucket(storage, day1).threads["local/mid-t"].ms, 30_000);
+        assert.equal(Storage.getDayBucket(storage, day2).threads["local/mid-t"].ms, 25_000);
+
+        root.unmount();
+      } finally {
+        dispose();
+      }
+    } finally {
+      globalThis.window = origWindow;
+      globalThis.document = origDocument;
+      Date.now = origDateNow;
+      performance.now = origPerfNow;
+    }
+  }
+
+  // 6. Bare threadKey draft promotion (threadKey === threadId) preserves continuous span and visits = 1
+  withOverlayHarness("#/draft/D-bare", ({ storage, advance, mountOverlay, threads }) => {
+    storage.set("prefs", { ...Storage.DEFAULT_PREFS, showCornerPill: true });
+    const ov = mountOverlay({ threadKey: "bare-t", environmentId: "local", model: "opus" });
+    advance(22_000);
+    storage.resetWriteCount();
+    globalThis.window.history.replaceState(null, "", "#/local/bare-t");
+    assert.equal(storage.writes.filter((w) => w.key.startsWith("day:")).length, 0);
+    const pill = ov.rerender();
+    assert.equal(visibleScreenTimeSlot(pill, 0).label, "22秒");
+    advance(8_000);
+    globalThis.window.history.pushState(null, "", "#/settings");
+    assert.equal(threads()["raw:draft:D-bare"], undefined);
+    assert.equal(threads()["local/bare-t"].ms, 30_000);
+    assert.equal(threads()["local/bare-t"].visits, 1);
+    ov.unmount();
+  });
+
+  // 7. Inactivity-paused draft (>60s) promoted in-place AND then React-key unmounted/remounted stays paused & keeps visits = 1
+  withOverlayHarness("#/draft/D-paused-swap", ({ storage, advance, mountOverlay, keydown, threads }) => {
+    storage.set("prefs", { ...Storage.DEFAULT_PREFS, showCornerPill: true, inactivityPauseEnabled: true });
+    const draftOv = mountOverlay({ threadKey: "local:ps-t", environmentId: "local", model: "opus" });
+    advance(70_000); // auto-pauses at 60s
+    globalThis.window.history.replaceState(null, "", "#/local/ps-t");
+    draftOv.unmount();
+    const serverOv = mountOverlay({ threadKey: "local:ps-t", environmentId: "local", model: "opus" });
+    const pausedPill = serverOv.rerender();
+    assert.equal(visibleScreenTimeSlot(pausedPill, 0).label, "1分钟");
+    assert.equal(visibleScreenTimeSlot(pausedPill, 0).paused, true);
+    advance(10_000); // still paused -> 0ms added
+    keydown();
+    advance(20_000);
+    globalThis.window.history.pushState(null, "", "#/settings");
+    assert.equal(threads()["raw:draft:D-paused-swap"], undefined);
+    assert.equal(threads()["local/ps-t"].ms, 80_000);
+    assert.equal(threads()["local/ps-t"].visits, 1);
+    serverOv.unmount();
+  });
+
+  // 8. Concurrent draft -> saved overlay handoff (new saved overlay mounts before old draft unmounts) preserves continuous timer & visits = 1
+  withOverlayHarness("#/draft/D-handoff", ({ storage, advance, mountOverlay, threads }) => {
+    storage.set("prefs", { ...Storage.DEFAULT_PREFS, showCornerPill: true });
+    const draftOv = mountOverlay({ threadKey: "local:handoff-t", environmentId: "local", model: "sonnet" });
+    advance(15_000);
+    globalThis.window.history.replaceState(null, "", "#/local/handoff-t");
+    // New saved overlay mounts BEFORE old draft overlay unmounts
+    const serverOv = mountOverlay({ threadKey: "local:handoff-t", environmentId: "local", model: "sonnet", working: true });
+    draftOv.unmount();
+    assert.equal(visibleScreenTimeSlot(serverOv.rerender(), 0).label, "15秒");
+    advance(5_000);
+    globalThis.window.history.pushState(null, "", "#/settings");
+    assert.equal(threads()["raw:draft:D-handoff"], undefined);
+    assert.equal(threads()["local/handoff-t"].ms, 20_000);
+    assert.equal(threads()["local/handoff-t"].visits, 1);
+    assert.equal(Storage.getMetaMap(storage)["raw:draft:D-handoff"], undefined);
+    serverOv.unmount();
+  });
 });
 
 // ---------------------------------------------------------------------------

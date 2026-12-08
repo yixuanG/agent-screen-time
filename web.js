@@ -336,28 +336,36 @@ function claimDraftComposite(draftId, composite) {
   }
 }
 
+function stMigrateCacheEntries(fromKey, toKey) {
+  if (typeof fromKey !== "string" || !fromKey || typeof toKey !== "string" || !toKey || fromKey === toKey) {
+    return;
+  }
+  if (!threadCacheTracker.has(toKey)) {
+    const draftObs = threadCacheTracker.get(fromKey);
+    if (draftObs) {
+      stSetThreadCacheObservation(toKey, { ...draftObs });
+    }
+  }
+  if (!expiredCacheSigs.has(toKey) && expiredCacheSigs.has(fromKey)) {
+    const draftExp = expiredCacheSigs.get(fromKey);
+    if (draftExp) stLatchCacheExpired(toKey, draftExp.sig, draftExp.expiresAt);
+  }
+  if (!cacheHighWaterByKey.has(toKey) && cacheHighWaterByKey.has(fromKey)) {
+    const hw = cacheHighWaterByKey.get(fromKey);
+    if (hw) {
+      stRecordCacheClockSample(toKey, hw.sig, hw.highWaterNow, false, null, hw.highWaterMono);
+    }
+  }
+}
+
 function addBoundSavedComposite(composite, savedKey) {
-  if (!composite || typeof savedKey !== "string" || !savedKey) return;
+  if (!composite || typeof savedKey !== "string" || !savedKey) return null;
+  let promotedDraftId = null;
   if (compositeToClaimedDraft.has(composite)) {
     const prevDraftId = compositeToClaimedDraft.get(composite);
     if (prevDraftId) {
-      const draftKey = `raw:draft:${prevDraftId}`;
-      if (!threadCacheTracker.has(savedKey)) {
-        const draftObs = threadCacheTracker.get(draftKey);
-        if (draftObs) {
-          stSetThreadCacheObservation(savedKey, { ...draftObs });
-        }
-      }
-      if (!expiredCacheSigs.has(savedKey) && expiredCacheSigs.has(draftKey)) {
-        const draftExp = expiredCacheSigs.get(draftKey);
-        if (draftExp) stLatchCacheExpired(savedKey, draftExp.sig, draftExp.expiresAt);
-      }
-      if (!cacheHighWaterByKey.has(savedKey) && cacheHighWaterByKey.has(draftKey)) {
-        const hw = cacheHighWaterByKey.get(draftKey);
-        if (hw) {
-          stRecordCacheClockSample(savedKey, hw.sig, hw.highWaterNow, false, null, hw.highWaterMono);
-        }
-      }
+      promotedDraftId = prevDraftId;
+      stMigrateCacheEntries(`raw:draft:${prevDraftId}`, savedKey);
     }
     compositeToClaimedDraft.delete(composite);
   }
@@ -370,6 +378,7 @@ function addBoundSavedComposite(composite, savedKey) {
     if (oldest === undefined) break;
     boundSavedCompositeToKey.delete(oldest);
   }
+  return promotedDraftId;
 }
 
 // A saved thread key is already "<encoded env>/<encoded threadId>", i.e. its own route path.
@@ -417,8 +426,8 @@ function stMayBindSavedKey(composite, savedKey) {
   );
 }
 
-function stUpsertOverlayMeta(targetIdentity, modelMeta, fallbackModel) {
-  if (!targetIdentity || !targetIdentity.key) return;
+function stBuildOverlayMetaPatch(targetIdentity, modelMeta, fallbackModel) {
+  if (!targetIdentity || !targetIdentity.key) return null;
   const patch = {
     environmentId: targetIdentity.environmentId,
     threadId: targetIdentity.threadId,
@@ -432,7 +441,48 @@ function stUpsertOverlayMeta(targetIdentity, modelMeta, fallbackModel) {
   if (modelMeta && modelMeta.hasDriverProp) {
     patch.driver = modelMeta.driver;
   }
+  return patch;
+}
+
+function stUpsertOverlayMeta(targetIdentity, modelMeta, fallbackModel) {
+  const patch = stBuildOverlayMetaPatch(targetIdentity, modelMeta, fallbackModel);
+  if (!patch) return;
   ST_Storage.upsertThreadMeta(host.storage, targetIdentity.key, patch);
+}
+
+function stMigrateDraftKeysToSaved(draftKeys, savedIdentity, modelMeta, fallbackModel) {
+  if (!savedIdentity || !savedIdentity.key) return;
+  const metaPatch = stBuildOverlayMetaPatch(savedIdentity, modelMeta, fallbackModel);
+  const validDraftKeys = Array.isArray(draftKeys)
+    ? Array.from(
+        new Set(
+          draftKeys.filter(
+            (k) => typeof k === "string" && k.startsWith("raw:") && k !== savedIdentity.key,
+          ),
+        ),
+      )
+    : [];
+  for (const dk of validDraftKeys) {
+    stMigrateCacheEntries(dk, savedIdentity.key);
+  }
+  if (validDraftKeys.length === 0 || typeof ST_Storage.migrateThreadKey !== "function") {
+    if (metaPatch) {
+      ST_Storage.upsertThreadMeta(host.storage, savedIdentity.key, metaPatch);
+    }
+    return;
+  }
+  let anyMigrated = false;
+  for (let i = 0; i < validDraftKeys.length; i += 1) {
+    const res = ST_Storage.migrateThreadKey(host.storage, validDraftKeys[i], savedIdentity.key, {
+      metaPatch: i === validDraftKeys.length - 1 ? metaPatch : null,
+    });
+    if (res && (res.migratedDays.length > 0 || res.metaMigrated)) {
+      anyMigrated = true;
+    }
+  }
+  if (anyMigrated) {
+    controller.notify();
+  }
 }
 let version = 0;
 let storageVersion = 0;
@@ -587,19 +637,21 @@ function stSyncRoute(nowWall, nowMono, markNavigated) {
   const prevTarget = prevState.target;
   const prevOwnerId = prevState.ownerId;
 
-  engine.setRoute(nextRoute, w, m);
-
-  if (
+  const isInPlaceDraftPromotion = Boolean(
     nextRoute &&
-    nextRoute.kind === "thread" &&
-    nextRoute.environmentId &&
-    nextRoute.threadId &&
-    prevOwnerId &&
-    prevTarget &&
-    !prevTarget.openable &&
-    (!prevTarget.environmentId || prevTarget.environmentId === nextRoute.environmentId) &&
-    prevTarget.threadKey === `${nextRoute.environmentId}:${nextRoute.threadId}`
-  ) {
+      nextRoute.kind === "thread" &&
+      nextRoute.environmentId &&
+      nextRoute.threadId &&
+      prevOwnerId &&
+      prevTarget &&
+      !prevTarget.openable &&
+      (!prevTarget.environmentId || prevTarget.environmentId === nextRoute.environmentId) &&
+      (prevTarget.threadKey === `${nextRoute.environmentId}:${nextRoute.threadId}` ||
+        prevTarget.threadKey === nextRoute.threadId),
+  );
+
+  if (isInPlaceDraftPromotion) {
+    const prevDraftKey = prevTarget.key;
     const promotedIdentity = {
       key: nextRoute.key,
       threadKey: prevTarget.threadKey,
@@ -612,19 +664,24 @@ function stSyncRoute(nowWall, nowMono, markNavigated) {
     const modelMeta = reg ? reg.getLatestModelMeta() : null;
     const effectiveModel = modelMeta ? modelMeta.model : prevState.model;
 
-    engine.promoteDraftTarget(prevOwnerId, promotedIdentity, effectiveModel, w, m);
+    // Atomically promote target + route + openSpan in-place before route leave can split it.
+    engine.promoteDraftTarget(prevOwnerId, promotedIdentity, effectiveModel, w, m, nextRoute);
 
     const origin = reg && typeof reg.getOriginState === "function" ? reg.getOriginState() : null;
     const promotedComposite =
       (origin && origin.composite) ||
       `${promotedIdentity.environmentId || ""}\0${promotedIdentity.threadKey}`;
-    addBoundSavedComposite(promotedComposite, promotedIdentity.key);
-
-    stUpsertOverlayMeta(promotedIdentity, modelMeta, effectiveModel);
+    const claimedDraftId = addBoundSavedComposite(promotedComposite, promotedIdentity.key);
 
     if (reg && typeof reg.onPromote === "function") {
       reg.onPromote(promotedIdentity);
     }
+
+    const draftKeysToMigrate = [prevDraftKey];
+    if (claimedDraftId) draftKeysToMigrate.push(`raw:draft:${claimedDraftId}`);
+    stMigrateDraftKeysToSaved(draftKeysToMigrate, promotedIdentity, modelMeta, effectiveModel);
+  } else {
+    engine.setRoute(nextRoute, w, m);
   }
 
   const afterState = engine.getState();
@@ -712,14 +769,27 @@ function stSyncRoute(nowWall, nowMono, markNavigated) {
       }
       if (matched) {
         const { ovOwnerId, reg, candidate } = matched;
+        const prevLatestId = reg.getLatestIdentity();
         const origin = reg.getOriginState();
-        if (origin && origin.composite) {
-          addBoundSavedComposite(origin.composite, candidate.key);
-        }
+        const claimedDraftId =
+          origin && origin.composite
+            ? addBoundSavedComposite(origin.composite, candidate.key)
+            : null;
         const modelMeta = reg.getLatestModelMeta();
-        reg.onBindIdentity(candidate, threadHash);
         engine.setTarget(ovOwnerId, candidate, modelMeta ? modelMeta.model : null, w, m);
-        stUpsertOverlayMeta(candidate, modelMeta, null);
+        reg.onBindIdentity(candidate, threadHash);
+        const draftKeysToMigrate = [];
+        if (prevLatestId && !prevLatestId.openable && prevLatestId.key) {
+          draftKeysToMigrate.push(prevLatestId.key);
+        }
+        if (claimedDraftId) {
+          draftKeysToMigrate.push(`raw:draft:${claimedDraftId}`);
+        }
+        if (draftKeysToMigrate.length > 0) {
+          stMigrateDraftKeysToSaved(draftKeysToMigrate, candidate, modelMeta, null);
+        } else {
+          stUpsertOverlayMeta(candidate, modelMeta, null);
+        }
       }
     }
   }
@@ -1540,12 +1610,22 @@ function ActiveScreenTimeOverlay(props) {
       if (effectiveIdentity.draftId) {
         claimDraftComposite(effectiveIdentity.draftId, propComposite);
       }
+      let claimedDraftId = null;
       if (effectiveIdentity.openable) {
-        addBoundSavedComposite(propComposite, effectiveIdentity.key);
+        claimedDraftId = addBoundSavedComposite(propComposite, effectiveIdentity.key);
       }
       originHashRef.current.pendingDraftBind = false;
       originHashRef.current.pendingRouteBind = false;
-      stUpsertOverlayMeta(effectiveIdentity, latestModelRef.current, null);
+      if (claimedDraftId) {
+        stMigrateDraftKeysToSaved(
+          [`raw:draft:${claimedDraftId}`],
+          effectiveIdentity,
+          latestModelRef.current,
+          null,
+        );
+      } else {
+        stUpsertOverlayMeta(effectiveIdentity, latestModelRef.current, null);
+      }
     }
     stNotifyIfSpanChanged();
     return undefined;
