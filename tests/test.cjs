@@ -493,6 +493,14 @@ test("styles.css uses T3 theme CSS variables, includes html.dark rules, and enfo
     /\.t3x-st-pill\s+\*\s*\{[^}]*pointer-events:\s*none\s*;/,
     "styles.css must disable pointer-events on .t3x-st-pill descendants",
   );
+  // CornerPill z-index must sit above T3 Code's right-panel preview/sheet layers (30..48)
+  // and strictly below Settings/AlertDialog modals (50).
+  const pillBlock = /\.t3x-st-pill\s*\{([^}]*)\}/.exec(css);
+  assert.ok(pillBlock, "styles.css must define .t3x-st-pill");
+  const zMatch = /z-index:\s*(\d+)\s*;/.exec(pillBlock[1]);
+  assert.ok(zMatch, ".t3x-st-pill must set an explicit numeric z-index");
+  const pillZ = Number(zMatch[1]);
+  assert.ok(pillZ >= 49 && pillZ < 50, `expected .t3x-st-pill z-index in [49, 50), got ${pillZ}`);
 });
 
 // ---------------------------------------------------------------------------
