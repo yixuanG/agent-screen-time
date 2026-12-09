@@ -438,7 +438,9 @@ test("manifest complies with t3code-extensions apiVersion 7 rules", () => {
   assert.equal(m.id, "agent-screen-time");
   assert.equal(m.apiVersion, 7);
   assert.ok(typeof m.name === "string" && m.name.trim().length > 0 && m.name.length <= 60);
+  const pkg = JSON.parse(read("package.json"));
   assert.match(m.version, /^\d+\.\d+\.\d+/);
+  assert.equal(m.version, pkg.version, "plugin.json and package.json versions must match");
   assert.ok(m.locales?.en?.name && m.locales?.en?.description);
   assert.deepEqual(m.permissions, ["ui", "agent"]);
   const webFiles = Array.isArray(m.entries?.web) ? m.entries.web : [m.entries?.web];
